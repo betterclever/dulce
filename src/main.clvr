@@ -12,7 +12,7 @@ fun usage(o: &mut Out) {
   o.write(b"  -f, --files        count files instead of bytes\n")
   o.write(b"  -x, --one-file-system  stay on PATH's file system\n")
   o.write(b"  -i, --browse       browse interactively: arrows move, open and go up\n")
-  o.write(b"  -j N               listing tasks: 1, 2, 4, 8, 16 (default) or 32\n")
+  o.write(b"  -j N               listing tasks: 1, 2, 4, 8 (default), 16 or 32\n")
   o.write(b"      --json         the shown entries as JSON lines, for scripts and agents\n")
   o.write(b"      --color, --no-color\n")
   o.write(b"  -h, --help\n\n")
@@ -45,7 +45,7 @@ suspend fun main(io: Io): U8 {
   var oCounts = false
   var oJson = false
   var oBrowse = false
-  var oFan = 4u64
+  var oFan = 3u64
   var path = Bytes()
   var shown = Bytes()
   var havePath = false

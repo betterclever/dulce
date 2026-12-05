@@ -4,11 +4,11 @@ How much space, and where: a disk-usage tool written in [CleverLang](../cleverla
 
 ```
 dulce ~/projects            # the biggest entries as a tree
-dulce -i ~/projects         # browse: arrows move, → opens, ← goes up, s sorts, a apparent size
+dulce -i ~/projects         # browse: arrows move, → opens, ← goes up, s sorts, a apparent size, y copies, p prints the path
 dulce --json -n 50 ~/data   # JSON lines, for scripts and agents
 ```
 
-- **Fast.** 16 tasks list directories in parallel, a whole batch of entries (names, sizes,
+- **Fast.** 8 tasks list directories in parallel, a whole batch of entries (names, sizes,
   inodes, times) per system call (`getattrlistbulk` on macOS; `readdir` + `fstatat`
   elsewhere). A coordinator task hands a directory only to an idle lister and builds the tree
   as listings arrive, one message per directory.
@@ -44,3 +44,19 @@ Totals and entry lists equal `du -sk` and `find` on a generated tree with hard l
 symbolic links (to files, folders and nowhere), a 1 GB sparse file, an unreadable folder,
 names with newlines, tabs, quotes and non-ASCII, 300 nested folders and a folder of 20,000
 files, and on real trees of up to 1.67 million files.
+
+`-s` is the sum of file lengths, each hard-linked file once. `du -A` is a little higher on
+the same tree: it rounds every entry up to 512 bytes and adds folders' own lengths (977,644K
+against dulce's 976,860K on the generated tree; that rule reproduces du's figure exactly).
+`-f` equals `find PATH ! -type d -print0` counted.
+
+With `-x`, the folders on another file system (six in macOS's `/System/Volumes`) are the
+ones `du -x` leaves out, and the unreadable count equals du's (789 there). A folder met twice
+by device and inode (macOS firmlinks: `/Users` is also `/System/Volumes/Data/Users`) is
+counted once and marked "counted elsewhere"; a whole-disk scan of `/` (15.2 million files)
+takes 56 s with a 1.5 GB peak.
+
+The default of 8 listing tasks was measured on an 18-core M-series Mac (6 performance cores),
+warm cache, alternating runs: 1.67 million files take 15–20 s with `-j 1`, 6.0 s with 4,
+4.0–4.5 s with 8, 3.8–4.5 s with 16; the 13.5-million-file data volume takes 38–51 s with 8
+and 43–57 s with 16, with half the system time at 8.
