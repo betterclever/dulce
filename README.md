@@ -12,10 +12,16 @@ dulce --json -n 50 ~/data   # JSON lines, for scripts and agents
   inodes, times) per system call (`getattrlistbulk` on macOS; `readdir` + `fstatat`
   elsewhere). A coordinator task hands a directory only to an idle lister and builds the tree
   as listings arrive, one message per directory.
-- **Read-only, and confined.** dulce's file system view is `fs.under(PATH).readOnly()`: the
-  compiler's capability checking means it can read below PATH and nothing else, and cannot
-  write, delete or open the network. Directories are opened one name at a time without
-  following symbolic links, so nothing outside PATH is ever opened.
+- **Read-only, and confined.** The compiler reports that the only host capabilities `main`
+  can reach are the file system, standard input and output, and the clock: no network
+  (`clever c src/main.clvr --exe --sandbox --print-sandbox`). The process starts with the
+  whole file system as its root (`bin/dulce` sets `CLEVER_ROOT=/`), and `main`'s first step
+  narrows it to `fs.under(PATH).readOnly()`. The runtime enforces that view: it refuses to open a
+  file for writing (so nothing can be written or truncated) and refuses every delete, rename
+  and new folder, and opens each folder by name, relative to its
+  parent's handle, without following symbolic links, so nothing outside PATH is opened.
+  These checks live in CleverLang's runtime, not in the type system, and dulce is not run
+  under a kernel sandbox.
 - **Exact.** Totals are space used on disk (`-s`: file lengths), each hard-linked file counted
   once, like `du`. Unreadable folders are marked and counted, never silently dropped.
 

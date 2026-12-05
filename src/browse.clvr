@@ -16,15 +16,82 @@ fun sortedKids(t: &Tree, key: &Buf<U64>, kids: &Kids, x: U64, mode: U64): Buf<U6
   for (j in kids.first[x] until kids.first[x + 1u64]) { cs.push(kids.list[j]) }
   if (mode == 0u64) { cs.sortBy { a, b -> key[a] > key[b] || (key[a] == key[b] && a < b) } }
   else if (mode == 2u64) { cs.sortBy { a, b -> t.mtime[a] > t.mtime[b] } }
-  else { cs.sortBy { a, b -> nameOf(t, a) < nameOf(t, b) } }
+  else { cs.sortBy { a, b -> nameLess(t, a, b) } }
   cs
 }
 
-// display width of a name, counting each UTF-8 sequence as one column
+// name order, byte by byte, compared in place in `t.names`
+fun nameLess(t: &Tree, a: U64, b: U64): Bool {
+  val va = t.nm[a]
+  val vb = t.nm[b]
+  val oa = va >> 16u64
+  val ob = vb >> 16u64
+  val la = va & 65535u64
+  val lb = vb & 65535u64
+  val n = if (la < lb) la else lb
+  var k = 0u64
+  var r = 2u64          // 2: equal so far
+  while (k < n && r == 2u64) decreases (n - k) {
+    val x = t.names[oa + k]
+    val y = t.names[ob + k]
+    if (x < y) { r = 1u64 } else if (x > y) { r = 0u64 }
+    k = k + 1u64
+  }
+  if (r == 2u64) la < lb else r == 1u64
+}
+
+// the columns a code point takes: 2 for East Asian wide and emoji, 0 for combining marks
+fun cpWidth(c: U64): U64 =
+  if ((c >= 0x300u64 && c < 0x370u64) || c == 0x200du64 || (c >= 0xfe00u64 && c < 0xfe10u64)) 0u64
+  else if ((c >= 0x1100u64 && c < 0x1160u64) || (c >= 0x2e80u64 && c < 0xa4d0u64 && c != 0x303fu64)
+        || (c >= 0xac00u64 && c < 0xd7a4u64) || (c >= 0xf900u64 && c < 0xfb00u64)
+        || (c >= 0xfe30u64 && c < 0xfe50u64) || (c >= 0xff00u64 && c < 0xff61u64)
+        || (c >= 0xffe0u64 && c < 0xffe7u64) || (c >= 0x1f300u64 && c < 0x1fb00u64)
+        || (c >= 0x20000u64 && c < 0x3fffeu64)) 2u64
+  else 1u64
+
+// the code point starting at s[k] (a stray continuation byte: itself) and its length
+fun decode(s: &Bytes, k: U64): (U64, U64) {
+  val b = s[k].toU64()
+  val n = if (b < 0xc0u64) 1u64 else if (b < 0xe0u64) 2u64 else if (b < 0xf0u64) 3u64 else 4u64
+  if (n == 1u64 || k + n > s.len) { return (b, 1u64) }
+  var c = b & (0x7fu64 >> n)
+  for (j in 1u64 until n) {
+    val x = s[k + j].toU64()
+    if ((x & 0xc0u64) != 0x80u64) { return (b, 1u64) }
+    c = (c << 6u64) | (x & 0x3fu64)
+  }
+  (c, n)
+}
+
+// display width of a name in terminal columns
 fun cells(s: &Bytes): U64 {
-  var n = 0u64
-  for (k in 0u64 until s.len) { if ((s[k] & 0xc0u8) != 0x80u8) { n = n + 1u64 } }
-  n
+  var w = 0u64
+  var k = 0u64
+  while (k < s.len) decreases (s.len - k) {
+    val (c, n) = decode(s, k)
+    w = w + cpWidth(c)
+    k = k + n
+  }
+  w
+}
+
+// the longest prefix of `s` at most `room` columns wide, cut between UTF-8 sequences
+fun cut(s: &Bytes, room: U64): Bytes {
+  var w = 0u64
+  var k = 0u64
+  var go = true
+  while (go && k < s.len) decreases (s.len - k) {
+    val (c, n) = decode(s, k)
+    val cw = cpWidth(c)
+    if (w + cw > room) { go = false } else {
+      w = w + cw
+      k = k + n
+    }
+  }
+  var o = Bytes()
+  o.append(s.sub(0u64, k))
+  o
 }
 
 partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur: U64, sel: U64,
@@ -42,7 +109,7 @@ partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur
   head.append(b" files")
   var hw = Bytes()
   pushName(hw, head)
-  if (cells(hw) > cols) { o.append(hw.sub(0u64, cols)) } else { o.append(hw); pad(o, cols - cells(hw)) }
+  if (cells(hw) > cols) { o.append(cut(hw, cols)) } else { o.append(hw); pad(o, cols - cells(hw)) }
   esc(o, b"0m\r\n")
   val body = rows - 2u64
   val whole = if (key[cur] == 0u64) 1u64 else key[cur]
@@ -74,7 +141,7 @@ partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur
       if ((t.kind[x] & 64u8) != 0u8) { nm.append(b"  (counted elsewhere)") }
       val used = 6u64 + 2u64 + w + 5u64 + 2u64
       val room = if (cols > used) cols - used else 0u64
-      if (cells(nm) > room) { rest.append(nm.sub(0u64, room)) } else { rest.append(nm) }
+      if (cells(nm) > room) { rest.append(cut(nm, room)) } else { rest.append(nm) }
       o.append(rest)
       esc(o, b"0m")
       esc(o, b"K")
@@ -92,7 +159,7 @@ partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur
   foot.append(b"  a ")
   foot.append(if (apparent) b"apparent size" else b"disk usage")
   foot.append(b"  q quit")
-  if (cells(foot) > cols) { o.append(foot.sub(0u64, cols)) } else { o.append(foot) }
+  if (cells(foot) > cols) { o.append(cut(foot, cols)) } else { o.append(foot) }
   esc(o, b"K")
   esc(o, b"0m")
 }
@@ -109,13 +176,15 @@ partial fun browse(out: &mut Out, inp: &mut In, t: &Tree, kids: &Kids, apparent0
   var mode = 0u64
   var apparent = apparent0
   var want = 0xffffffffffffffffu64   // a node to select once its folder's list is made
+  var cs = Buf<U64>()                 // `cur`'s children in the sort's order
+  var stale = true                    // `cs` is to be made again (folder, sort or size changed)
   var go = true
   while (go) {
     val term = out.term()
     val rows = if ((term >> 32u64) < 4u64) 24u64 else term >> 32u64
     val cols = if ((term & 0xffffffffu64) < 40u64) 80u64 else term & 0xffffffffu64
     val key = if (apparent) t.app.share() else t.size.share()
-    val cs = sortedKids(t, key, kids, cur, mode)
+    if (stale) { cs = sortedKids(t, key, kids, cur, mode); stale = false }
     val body = rows - 2u64
     if (want != 0xffffffffffffffffu64) {
       for (j in 0u64 until cs.len) { if (cs[j] == want) { sel = j } }
@@ -148,6 +217,7 @@ partial fun browse(out: &mut Out, inp: &mut In, t: &Tree, kids: &Kids, apparent0
     else if (k == 1002u64 || k == 13u64 || k == 108u64) {                              // open
       if (sel < cs.len && (t.kind[cs[sel]] & 15u8) == 2u8) {
         cur = cs[sel]
+        stale = true
         sel = 0u64
         top = 0u64
       }
@@ -155,11 +225,12 @@ partial fun browse(out: &mut Out, inp: &mut In, t: &Tree, kids: &Kids, apparent0
       if (cur != 0u64) {
         want = cur
         cur = t.par[cur]
+        stale = true
         sel = 0u64
         top = 0u64
       }
-    } else if (k == 115u64) { mode = (mode + 1u64) % 3u64 }
-    else if (k == 97u64) { apparent = !apparent }
+    } else if (k == 115u64) { mode = (mode + 1u64) % 3u64; stale = true }
+    else if (k == 97u64) { apparent = !apparent; stale = true }
   }
   var e = Bytes()
   esc(e, b"?25h")
