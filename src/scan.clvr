@@ -1,0 +1,88 @@
+package dulce
+import std.*
+
+// ---- the parallel walk -------------------------------------------------------------------
+//
+// Listers take an open directory from `work`, list it with `Fs.scanRead` and send the listing
+// to `back` as one message: [directory handle u64][errors u64][records]. A record is
+// `Fs.scanRead`'s (kind u8, name length u16, link count u32, device u32, allocated bytes u64,
+// length u64, inode u64, mtime ns u64, name), except that a subdirectory's allocated-bytes
+// field holds the handle the lister opened for it (fsFail: not descended, on another file
+// system; fsFail - 1: it could not be opened). The coordinator
+// (main) hands a directory only to an idle lister, so it never blocks on `work`, and it only
+// ever waits on `back`: no cycle of full channels, so no deadlock.
+
+const REC: U64 = 43u64
+const CHUNK: U64 = 262144u64
+
+fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1u64].toU64() << 8u64)
+fun ld32(b: &Bytes, k: U64): U64 = ld16(b, k) | (ld16(b, k + 2u64) << 16u64)
+fun ld64(b: &Bytes, k: U64): U64 = ld32(b, k) | (ld32(b, k + 4u64) << 32u64)
+fun st64(b: &mut Bytes, k: U64, v: U64) {
+  for (j in 0u64 until 8u64) { b[k + j] = ((v >> (8u64 * j)) & 255u64).truncU8() }
+}
+
+suspend fun lister(fs: &mut Fs, work: Channel<U64>, back: Channel<Bytes>, oneDev: Bool) {
+  var b = Bytes.zeros(CHUNK)
+  var go = true
+  while (go) {
+    val h = work.receive()
+    if (h == fsFail) { go = false } else {
+      var msg = Bytes.withCapacity(4096u64)
+      msg.pushLe64(h)
+      msg.pushLe64(0u64)
+      var errs = 0u64
+      var more = true
+      var dirDev = 0u64
+      var haveDev = false
+      while (more) {
+        val n = fs.scanRead(h, b)
+        if (n == 0u64 || n == fsFail || n > CHUNK) {
+          if (n != 0u64) { errs = errs + 1u64 }
+          more = false
+        } else {
+          val base = msg.len
+          msg.append(b.sub(0u64, n))
+          // the directory's own device: that of its first entry that is not a directory
+          if (oneDev && !haveDev) {
+            var k = 0u64
+            while (k + REC <= n && !haveDev) {
+              if (b[k] != 2u8) { dirDev = ld32(b, k + 7u64); haveDev = true }
+              k = k + REC + ld16(b, k + 1u64)
+            }
+          }
+          var k = 0u64
+          while (k + REC <= n) {
+            val nl = ld16(b, k + 1u64)
+            if (b[k] == 2u8) {
+              var c = fsFail
+              if (!oneDev || !haveDev || ld32(b, k + 7u64) == dirDev) {
+                c = fs.scanOpen(h, b.sub(k + REC, nl))
+                if (c == fsFail) { c = fsFail - 1u64 }
+              }
+              st64(msg, base + k + 11u64, c)
+            }
+            k = k + REC + nl
+          }
+        }
+      }
+      fs.scanClose(h)
+      st64(msg, 8u64, errs)
+      back.send(msg)
+    }
+  }
+}
+
+// 2^d listers, each with its own view split from `fs`
+suspend fun fan(fs: Fs, d: U64, work: Channel<U64>, back: Channel<Bytes>, oneDev: Bool) {
+  if (d == 0u64) {
+    var f = fs
+    lister(f, work, back, oneDev)
+  } else {
+    val (a, b) = fs.split()
+    scope {
+      spawn { fan(a, d - 1u64, work, back, oneDev) }
+      spawn { fan(b, d - 1u64, work, back, oneDev) }
+    }
+  }
+}

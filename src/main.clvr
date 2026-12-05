@@ -1,0 +1,199 @@
+package dulce
+import std.*
+
+const VERSION: U64 = 1u64
+
+fun usage(o: &mut Out) {
+  o.write(b"dulce: how much space, and where. Written in CleverLang.\n\n")
+  o.write(b"usage: dulce [options] [PATH]\n\n")
+  o.write(b"  -n N               show the N biggest entries (default: the terminal's height)\n")
+  o.write(b"  -d N               go at most N levels deep\n")
+  o.write(b"  -s, --apparent     file lengths instead of space used on disk\n")
+  o.write(b"  -f, --files        count files instead of bytes\n")
+  o.write(b"  -x, --one-file-system  stay on PATH's file system\n")
+  o.write(b"  -j N               listing tasks: 1, 2, 4, 8, 16 (default) or 32\n")
+  o.write(b"      --json         the shown entries as JSON lines, for scripts and agents\n")
+  o.write(b"      --color, --no-color\n")
+  o.write(b"  -h, --help\n\n")
+  o.write(b"dulce reads only below PATH and never writes: its file system view is read-only.\n")
+}
+
+fun num(a: &Bytes): U64 {
+  var v = 0u64
+  var ok = a.len > 0u64
+  for (k in 0u64 until a.len) {
+    val c = a[k]
+    if (c < 48u8 || c > 57u8 || v > 100000000000u64) { ok = false } else { v = v * 10u64 + (c - 48u8).toU64() }
+  }
+  if (ok) v else 0xffffffffffffffffu64
+}
+
+suspend fun main(io: Io): U8 {
+  val (sout, err, inp, fs0, clock0, rng, net, args) = io
+  var out = sout
+  var eout = err
+  var clock = clock0
+  val t0 = clock.now()
+  var oLines = 0u64
+  var oDepth = 0xffffffffffffffffu64
+  var oApparent = false
+  var oOneDev = false
+  var oColor = 2u64
+  var oCounts = false
+  var oJson = false
+  var oFan = 4u64
+  var path = Bytes()
+  var shown = Bytes()
+  var havePath = false
+  var i = 0u64
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    i = i + 1u64
+    if (a == b"-h" || a == b"--help") { usage(out); return 0u8 }
+    else if (a == b"-s" || a == b"--apparent" || a == b"--apparent-size") { oApparent = true }
+    else if (a == b"-f" || a == b"--files") { oCounts = true }
+    else if (a == b"-x" || a == b"--one-file-system") { oOneDev = true }
+    else if (a == b"--json") { oJson = true }
+    else if (a == b"--color") { oColor = 1u64 }
+    else if (a == b"--no-color" || a == b"-c") { oColor = 0u64 }
+    else if (a == b"-n" || a == b"-d" || a == b"-j" || a == b"--as") {
+      if (i >= args.len()) { usage(eout); return 2u8 }
+      val v = args.bytes(i)
+      i = i + 1u64
+      if (a == b"--as") { shown = v } else {
+        val x = num(v)
+        if (x == 0xffffffffffffffffu64) { eout.write(b"dulce: not a number: "); eout.println(v); return 2u8 }
+        if (a == b"-n") { oLines = x }
+        else if (a == b"-d") { oDepth = x }
+        else {
+          var d = 0u64
+          while (d < 5u64 && (1u64 << (d + 1u64)) <= x) decreases (5u64 - d) { d = d + 1u64 }
+          oFan = d
+        }
+      }
+    } else if (a.len > 0u64 && a[0] == 45u8) {
+      eout.write(b"dulce: unknown option ")
+      eout.println(a)
+      return 2u8
+    } else if (havePath) {
+      eout.println(b"dulce: one path at a time")
+      return 2u8
+    } else { path = a; havePath = true }
+  }
+  if (shown.len == 0u64) { shown = if (havePath) path.share() else b"." }
+
+  val term = out.term()
+  val color = oColor == 1u64 || (oColor == 2u64 && term != 0u64 && !oJson)
+  val cols = if (term == 0u64) 100u64 else term & 0xffffffffu64
+  if (oLines == 0u64) {
+    val rows = term >> 32u64
+    oLines = if (term == 0u64 || rows < 8u64) 30u64 else rows - 3u64
+  }
+
+  // the view: read-only and confined to the path
+  var fs = if (!havePath || path == b".") fs0.readOnly() else fs0.under(path).readOnly()
+  val root = fs.scanOpen(0u64, b".")
+  if (root == fsFail) { eout.write(b"dulce: cannot read "); eout.println(shown); return 1u8 }
+
+  var t = newTree(shown)
+  var errors = 0u64
+  val workers = 1u64 << oFan
+  val work = Channel<U64>(workers)
+  val back = Channel<Bytes>(1024u64)
+  val oneDev = oOneDev
+  val fd = oFan
+  scope {
+    spawn { fan(fs, fd, work, back, oneDev) }
+    var frontier = Buf<U64>()
+    frontier.push(root)
+    var where = hashMapOf<U64, U64>()
+    where.insert(root, 0u64)
+    var links = hashMapOf<U64, U64>()
+    var idle = workers
+    var busy = 0u64
+    var go = true
+    while (go) {
+      while (idle > 0u64 && frontier.len > 0u64) {
+        work.send(frontier.pop() ?: 0u64)
+        idle = idle - 1u64
+        busy = busy + 1u64
+      }
+      if (busy == 0u64) { go = false } else {
+        val m = back.receive()
+        idle = idle + 1u64
+        busy = busy - 1u64
+        val h = ld64(m, 0u64)
+        val parent = where.get(h) ?: 0u64
+        val e = ld64(m, 8u64)
+        if (e > 0u64) {
+          errors = errors + e
+          t.kind[parent] = t.kind[parent] | 16u8
+        }
+        var k = 16u64
+        while (k + REC <= m.len) {
+          val kind = m[k]
+          val nl = ld16(m, k + 1u64)
+          if (kind == 2u8) {
+            val c = ld64(m, k + 11u64)
+            val x = addNode(t, parent, 2u8, m.sub(k + REC, nl), 0u64, 0u64, 0u64, ld64(m, k + 35u64))
+            if (c == fsFail - 1u64) {
+              errors = errors + 1u64
+              t.kind[x] = t.kind[x] | 16u8
+            } else if (c != fsFail) { where.insert(c, x); frontier.push(c) }
+          } else {
+            var alloc = ld64(m, k + 11u64)
+            var len = ld64(m, k + 19u64)
+            if (ld32(m, k + 3u64) > 1u64) {
+              // a hard link: counted once, where it is first met
+              val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+              if (links.contains(key)) { alloc = 0u64; len = 0u64 } else { links.insert(key, 1u64) }
+            }
+            addNode(t, parent, kind, m.sub(k + REC, nl), alloc, len, 1u64, ld64(m, k + 35u64))
+          }
+          k = k + REC + nl
+        }
+        where.remove(h)
+      }
+    }
+    var s = 0u64
+    while (s < workers) { work.send(fsFail); s = s + 1u64 }
+  }
+  total(t)
+  val t1 = clock.now()
+
+  val key = if (oCounts) t.cnt.share() else if (oApparent) t.app.share() else t.size.share()
+  val kids = kidsOf(t)
+  val dep = depths(t)
+  val rank = pick(t, key, kids, dep, oLines, oDepth)
+  var buf = Bytes()
+  if (oJson) { emitJson(buf, t, kids, rank) } else { draw(buf, t, key, kids, rank, dep, oCounts, color, cols) }
+
+  // the summary
+  if (!oJson) {
+    sgr(buf, color, b"2")
+    buf.append(sizeText(if (oApparent) t.app[0u64] else t.size[0u64]))
+    buf.append(b" in ")
+    pushGrouped(buf, t.cnt[0u64])
+    buf.append(b" files, ")
+    pushGrouped(buf, t.par.len - t.cnt[0u64])
+    buf.append(b" folders \xc2\xb7 ")
+    val ms = (t1 - t0) / 1000000u64
+    pushDec(buf, ms / 1000u64)
+    buf.push(46u8)
+    val f = ms % 1000u64
+    if (f < 100u64) { buf.push(48u8) }
+    if (f < 10u64) { buf.push(48u8) }
+    pushDec(buf, f)
+    buf.append(b" s")
+    if (errors > 0u64) {
+      buf.append(b" \xc2\xb7 ")
+      sgr(buf, color, b"0;31")
+      pushGrouped(buf, errors)
+      buf.append(b" unreadable")
+    }
+    sgr(buf, color, b"0")
+    buf.push(10u8)
+  }
+  out.write(buf)
+  0u8
+}

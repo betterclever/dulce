@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# dulce PATH...: runs out/dulce with the file system root as its capability's root and PATH
+# resolved to a physical path below it (Fs paths are confined and never follow links).
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+args=(); path=""; shown=""
+while (($#)); do
+  case $1 in
+    -n|-d|-j) args+=("$1" "$2"); shift 2 ;;
+    -*) args+=("$1"); shift ;;
+    *) shown=$1; path=$1; shift ;;
+  esac
+done
+[[ -z $path ]] && { path=.; shown=.; }
+abs=$(cd "$path" 2>/dev/null && pwd -P) || { echo "dulce: no such directory: $path" >&2; exit 1; }
+rel=${abs#/}; [[ -z $rel ]] && rel=.
+CLEVER_ROOT=/ exec "$here/out/dulce" "${args[@]}" --as "$shown" "$rel"

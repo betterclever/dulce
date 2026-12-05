@@ -1,0 +1,58 @@
+package dulce
+import std.*
+
+// ---- the tree ----------------------------------------------------------------------------
+//
+// One node per entry, in the order the coordinator met them. A node is created while its
+// parent's listing is read, so a child's index is always larger than its parent's: folder
+// totals are one backward pass, depths one forward pass.
+
+data Tree(
+  val par: Buf<U64>,     // parent index (the root: itself)
+  val size: Buf<U64>,    // allocated bytes, then (after `total`) with everything below
+  val app: Buf<U64>,     // length in bytes (apparent size), likewise
+  val cnt: Buf<U64>,     // files, likewise
+  val kind: Buf<U8>,       // 1 file, 2 directory, 3 symbolic link, 4 other; +16 unreadable
+  val nm: Buf<U64>,      // name: offset << 16 | length, into `names`
+  val mtime: Buf<U64>,   // ns since the epoch
+  val names: Buf<U8>)
+
+fun newTree(rootName: &Bytes): Tree {
+  var t = Tree(Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+  addNode(t, 0u64, 2u8, rootName, 0u64, 0u64, 0u64, 0u64)
+  t
+}
+
+fun addNode(t: &mut Tree, parent: U64, kind: U8, name: &Bytes, size: U64, app: U64, files: U64,
+            mt: U64): U64 {
+  var i = t.par.len
+  t.par.push(parent)
+  t.size.push(size)
+  t.app.push(app)
+  t.cnt.push(files)
+  t.kind.push(kind)
+  val nl = if (name.len > 65535u64) 65535u64 else name.len
+  t.nm.push((t.names.len << 16u64) | nl)
+  t.names.append(name.sub(0u64, nl))
+  t.mtime.push(mt)
+  i
+}
+
+fun nameOf(t: &Tree, i: U64): Bytes {
+  val v = t.nm[i]
+  var out = Bytes()
+  out.append(t.names.sub(v >> 16u64, v & 65535u64))
+  out
+}
+
+// folder totals: every node added into its parent, last node first
+fun total(t: &mut Tree) {
+  var i = t.par.len
+  while (i > 1u64) decreases (i) {
+    i = i - 1u64
+    val p = t.par[i]
+    t.size[p] = t.size[p] + t.size[i]
+    t.app[p] = t.app[p] + t.app[i]
+    t.cnt[p] = t.cnt[p] + t.cnt[i]
+  }
+}

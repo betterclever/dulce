@@ -1,0 +1,308 @@
+package dulce
+import std.*
+
+// ---- choosing what to show ---------------------------------------------------------------
+
+// children lists: kids(i) = list[first[i] until first[i + 1]], in index order
+data Kids(val first: Buf<U64>, val list: Buf<U64>)
+
+fun kidsOf(t: &Tree): Kids {
+  val n = t.par.len
+  var first = Buf<U64>.zeros(n + 1u64)
+  for (i in 1u64 until n) { val p = t.par[i]; first[p + 1u64] = first[p + 1u64] + 1u64 }
+  for (i in 0u64 until n) { first[i + 1u64] = first[i + 1u64] + first[i] }
+  var at = first.share()
+  var pos = Buf<U64>.zeros(n + 1u64)
+  for (i in 0u64 until n + 1u64) { pos[i] = first[i] }
+  var list = Buf<U64>.zeros(if (n > 0u64) n - 1u64 else 0u64)
+  for (i in 1u64 until n) { val p = t.par[i]; list[pos[p]] = i; pos[p] = pos[p] + 1u64 }
+  Kids(first, list)
+}
+
+fun depths(t: &Tree): Buf<U64> {
+  val n = t.par.len
+  var d = Buf<U64>.zeros(n)
+  for (i in 1u64 until n) { d[i] = d[t.par[i]] + 1u64 }
+  d
+}
+
+// a max-heap of node indices by key (ties: the smaller index first)
+fun above(key: &Buf<U64>, a: U64, b: U64): Bool = key[a] > key[b] || (key[a] == key[b] && a < b)
+
+partial fun heapPush(h: &mut Buf<U64>, key: &Buf<U64>, x: U64) {
+  h.push(x)
+  var i = h.len - 1u64
+  while (i > 0u64) {
+    val p = (i - 1u64) / 2u64
+    if (above(key, h[i], h[p])) { h.swap(i, p); i = p } else { i = 0u64 }
+  }
+}
+
+partial fun heapPop(h: &mut Buf<U64>, key: &Buf<U64>): U64 {
+  val top = h[0u64]
+  val last = h.pop() ?: 0u64
+  if (h.len > 0u64) {
+    h[0u64] = last
+    var i = 0u64
+    var go = true
+    while (go) {
+      val l = 2u64 * i + 1u64
+      val r = l + 1u64
+      var m = i
+      if (l < h.len && above(key, h[l], h[m])) { m = l }
+      if (r < h.len && above(key, h[r], h[m])) { m = r }
+      if (m == i) { go = false } else { h.swap(i, m); i = m }
+    }
+  }
+  top
+}
+
+// rank[i]: the order in which node i was chosen (the biggest first), or none (U64 max). The
+// root is always chosen; then the biggest node whose parent is chosen, `n` in all, never below
+// `maxDepth`.
+partial fun pick(t: &Tree, key: &Buf<U64>, kids: &Kids, dep: &Buf<U64>, n: U64, maxDepth: U64): Buf<U64> {
+  val none = 0xffffffffffffffffu64
+  var rank = Buf<U64>()
+  rank.resize(t.par.len, none)
+  var h = Buf<U64>()
+  heapPush(h, key, 0u64)
+  var got = 0u64
+  while (got < n && h.len > 0u64) {
+    val x = heapPop(h, key)
+    rank[x] = got
+    got = got + 1u64
+    if (dep[x] < maxDepth) {
+      for (j in kids.first[x] until kids.first[x + 1u64]) { heapPush(h, key, kids.list[j]) }
+    }
+  }
+  rank
+}
+
+// the chosen children of `x`, by rank
+fun chosenKids(kids: &Kids, rank: &Buf<U64>, x: U64): Buf<U64> {
+  var out = Buf<U64>()
+  for (j in kids.first[x] until kids.first[x + 1u64]) {
+    val c = kids.list[j]
+    if (rank[c] != 0xffffffffffffffffu64) {
+      out.push(c)
+      var k = out.len - 1u64
+      while (k > 0u64 && rank[out[k - 1u64]] > rank[out[k]]) decreases (k) { out.swap(k - 1u64, k); k = k - 1u64 }
+    }
+  }
+  out
+}
+
+// ---- text --------------------------------------------------------------------------------
+
+fun pushDec(o: &mut Buf<U8>, v: U64) {
+  var d = Bytes()
+  var x = v
+  if (x == 0u64) { d.push(48u8) }
+  while (x > 0u64) decreases (x) { d.push((48u64 + x % 10u64).truncU8()); x = x / 10u64 }
+  var k = d.len
+  while (k > 0u64) decreases (k) { k = k - 1u64; o.push(d[k]) }
+}
+
+// with thousands separators: 1,668,919
+fun pushGrouped(o: &mut Buf<U8>, v: U64) {
+  var d = Bytes()
+  pushDec(d, v)
+  for (k in 0u64 until d.len) {
+    if (k > 0u64 && (d.len - k) % 3u64 == 0u64) { o.push(44u8) }
+    o.push(d[k])
+  }
+}
+
+fun pad(o: &mut Buf<U8>, n: U64) { for (k in 0u64 until n) { o.push(32u8) } }
+
+// a size the way people read it, at most 5 columns: 512B, 9.9K, 191G
+fun sizeText(v: U64): Bytes {
+  val units = b"BKMGTPE"
+  var u = 0u64
+  var unit = 1u64
+  while (u < 6u64 && v / unit >= 1024u64) decreases (6u64 - u) { unit = unit * 1024u64; u = u + 1u64 }
+  var o = Bytes()
+  if (u == 0u64) { pushDec(o, v) } else {
+    val t10 = (v / unit) * 10u64 + ((v % unit) * 10u64 + unit / 2u64) / unit
+    if (t10 < 100u64) {
+      pushDec(o, t10 / 10u64)
+      o.push(46u8)
+      pushDec(o, t10 % 10u64)
+    } else { pushDec(o, (v + unit / 2u64) / unit) }
+  }
+  o.push(units[u])
+  o
+}
+
+fun pushRight(o: &mut Buf<U8>, s: &Bytes, w: U64) {
+  if (s.len < w) { pad(o, w - s.len) }
+  o.append(s)
+}
+
+// a name as text: control bytes shown as \n, \t or \xNN
+fun pushName(o: &mut Buf<U8>, s: &Bytes) {
+  val hex = b"0123456789abcdef"
+  for (k in 0u64 until s.len) {
+    val c = s[k]
+    if (c == 10u8) { o.append(b"\\n") }
+    else if (c == 9u8) { o.append(b"\\t") }
+    else if (c < 32u8 || c == 127u8) {
+      o.append(b"\\x")
+      o.push(hex[(c >> 4u8).toU64()])
+      o.push(hex[(c & 15u8).toU64()])
+    } else { o.push(c) }
+  }
+}
+
+fun sgr(o: &mut Buf<U8>, color: Bool, code: &Bytes) {
+  if (color) { o.push(27u8); o.push(91u8); o.append(code); o.push(109u8) }
+}
+
+// a bar of `w` cells for frac/(8 w), in eighths
+fun pushBar(o: &mut Buf<U8>, eighths: U64, w: U64, color: Bool) {
+  val full = eighths / 8u64
+  val part = eighths % 8u64
+  sgr(o, color, b"36")
+  for (k in 0u64 until full) { o.append(b"\xe2\x96\x88") }
+  var used = full
+  if (part > 0u64 && used < w) {
+    o.push(0xe2u8); o.push(0x96u8); o.push((0x90u64 - part).truncU8())
+    used = used + 1u64
+  }
+  if (color) {
+    sgr(o, color, b"0;2")
+    for (k in used until w) { o.append(b"\xe2\x96\x91") }
+  } else { pad(o, w - used) }
+  sgr(o, color, b"0")
+}
+
+// ---- the tree as text --------------------------------------------------------------------
+
+// biggest first, from the root down; each line: size, bar, share of the whole, tree, name
+partial fun draw(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, kids: &Kids, rank: &Buf<U64>,
+                 dep: &Buf<U64>, counts: Bool, color: Bool, cols: U64) {
+  val whole = if (key[0u64] == 0u64) 1u64 else key[0u64]
+  val w = if (cols / 5u64 < 8u64) 8u64 else if (cols / 5u64 > 24u64) 24u64 else cols / 5u64
+  val lastBit = 0x8000000000000000u64
+  var lastAt = Bytes.zeros(4096u64)
+  var stack = Buf<U64>()
+  stack.push(0u64 | lastBit)
+  while (stack.len > 0u64) {
+    val e = stack.pop() ?: 0u64
+    val x = e & (lastBit - 1u64)
+    val last = (e & lastBit) != 0u64
+    val d = dep[x]
+    // size
+    if (counts) {
+      var s = Bytes()
+      pushGrouped(s, key[x])
+      sgr(o, color, b"1")
+      pushRight(o, s, 9u64)
+    } else {
+      sgr(o, color, b"1")
+      pushRight(o, sizeText(key[x]), 5u64)
+    }
+    sgr(o, color, b"0")
+    o.append(b"  ")
+    // bar and share
+    val v = key[x]
+    pushBar(o, if (v > 0xffffffffffffu64) (v / (whole / (8u64 * w) + 1u64)) else v * 8u64 * w / whole, w, color)
+    o.push(32u8)
+    var pc = Bytes()
+    pushDec(pc, v * 100u64 / whole)
+    pc.push(37u8)
+    sgr(o, color, b"2")
+    pushRight(o, pc, 4u64)
+    sgr(o, color, b"0")
+    o.append(b"  ")
+    // tree
+    if (d > 0u64) {
+      sgr(o, color, b"2")
+      for (l in 1u64 until d) {
+        if (l < lastAt.len && lastAt[l] == 1u8) { o.append(b"   ") } else { o.append(b"\xe2\x94\x82  ") }
+      }
+      if (last) { o.append(b"\xe2\x94\x94\xe2\x94\x80 ") } else { o.append(b"\xe2\x94\x9c\xe2\x94\x80 ") }
+      sgr(o, color, b"0")
+      if (d < lastAt.len) { lastAt[d] = if (last) 1u8 else 0u8 }
+    }
+    val k = t.kind[x]
+    if ((k & 15u8) == 2u8) { sgr(o, color, b"1;34") }
+    pushName(o, nameOf(t, x))
+    if ((k & 15u8) == 2u8 && x > 0u64) { o.push(47u8) }
+    sgr(o, color, b"0")
+    if ((k & 16u8) != 0u8) {
+      sgr(o, color, b"31")
+      o.append(b"  (unreadable)")
+      sgr(o, color, b"0")
+    }
+    o.push(10u8)
+    // children, the first popped first
+    val cs = chosenKids(kids, rank, x)
+    var j = cs.len
+    while (j > 0u64) decreases (j) {
+      j = j - 1u64
+      stack.push(cs[j] | (if (j == cs.len - 1u64) lastBit else 0u64))
+    }
+  }
+}
+
+// ---- JSON lines --------------------------------------------------------------------------
+
+fun pushJsonStr(o: &mut Buf<U8>, s: &Bytes) {
+  val hex = b"0123456789abcdef"
+  o.push(34u8)
+  for (k in 0u64 until s.len) {
+    val c = s[k]
+    if (c == 34u8 || c == 92u8) { o.push(92u8); o.push(c) }
+    else if (c < 32u8 || c == 127u8) {
+      o.append(b"\\u00")
+      o.push(hex[(c >> 4u8).toU64()])
+      o.push(hex[(c & 15u8).toU64()])
+    } else { o.push(c) }
+  }
+  o.push(34u8)
+}
+
+// the path of a node: its ancestors' names joined by '/'
+partial fun pathOf(t: &Tree, x: U64): Bytes {
+  var chain = Buf<U64>()
+  var y = x
+  while (y != 0u64) { chain.push(y); y = t.par[y] }
+  var p = nameOf(t, 0u64)
+  var j = chain.len
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    if (p.len == 0u64 || p[p.len - 1u64] != 47u8) { p.push(47u8) }
+    p.append(nameOf(t, chain[j]))
+  }
+  p
+}
+
+// one object per shown entry, biggest first
+partial fun emitJson(o: &mut Buf<U8>, t: &Tree, kids: &Kids, rank: &Buf<U64>) {
+  var order = Buf<U64>()
+  for (x in 0u64 until t.par.len) {
+    if (rank[x] != 0xffffffffffffffffu64) {
+      if (order.len <= rank[x]) { order.resize(rank[x] + 1u64, 0u64) }
+      order[rank[x]] = x
+    }
+  }
+  for (j in 0u64 until order.len) {
+    val x = order[j]
+    val k = t.kind[x] & 15u8
+    o.append(b"{\"path\":")
+    pushJsonStr(o, pathOf(t, x))
+    o.append(b",\"kind\":\"")
+    o.append(if (k == 2u8) b"dir" else if (k == 1u8) b"file" else if (k == 3u8) b"symlink" else b"other")
+    o.append(b"\",\"bytes\":")
+    pushDec(o, t.size[x])
+    o.append(b",\"apparent\":")
+    pushDec(o, t.app[x])
+    o.append(b",\"files\":")
+    pushDec(o, t.cnt[x])
+    o.append(b",\"mtime\":")
+    pushDec(o, t.mtime[x] / 1000000000u64)
+    if ((t.kind[x] & 16u8) != 0u8) { o.append(b",\"unreadable\":true") }
+    o.append(b"}\n")
+  }
+}
