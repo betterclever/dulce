@@ -1,29 +1,40 @@
-# dulce
+<p align="center">
+  <img src="assets/banner.svg" alt="dulce: the sweetest disk usage" width="760">
+</p>
 
-**The sweetest disk usage.** Like `du`, but fast, exact, and safe to hand to an agent.
+<p align="center">
+  Like <code>du</code>, but fast, exact, and safe to hand to an agent.<br>
+  Written in <a href="https://github.com/cleverlang/cleverlang">CleverLang</a>.
+</p>
 
-Written in [CleverLang](https://github.com/cleverlang/cleverlang).
+## Benchmarks
 
-```
-$ dulce cleverlang
- 2.1G  ████████████████████ 100%  cleverlang
- 1.5G  ██████████████▏       71%  ├─ .lake/
- 1.5G  ██████████████▏       71%  │  └─ build/
- 859M  ███████▊              39%  │     ├─ lib/
- 847M  ███████▊              38%  │     │  └─ Clever/
- 285M  ██▌                   13%  │     │     ├─ Flow/
- 242M  ██▏                   11%  │     │     └─ Kernel/
- 502M  ████▌                 23%  │     ├─ bin/
- 190M  █▋                     8%  │     └─ ir/
- 410M  ███▊                  18%  └─ out/
- 260M  ██▍                   11%     └─ difftest/
-2.1G in 23,262 files, 2,114 folders · 0.027 s
-```
+<p align="center">
+  <img src="assets/bench.svg" alt="median wall time: dulce 4.98 s, dua 5.50 s, pdu 7.93 s, dust 8.34 s, gdu 9.61 s" width="680">
+</p>
+
+| tool | median | fastest | runs |
+| --- | ---: | ---: | --- |
+| **dulce** | **4.98 s** | **4.74 s** | 9.57 4.91 8.06 4.98 4.86 4.74 5.09 |
+| dua | 5.50 s | 5.16 s | 9.93 5.16 9.23 5.60 5.29 5.50 5.49 |
+| pdu | 7.93 s | 7.68 s | 8.47 9.22 7.68 7.93 8.00 7.81 7.72 |
+| dust | 8.34 s | 7.79 s | 16.40 8.34 10.59 8.73 7.79 7.83 7.91 |
+| gdu | 9.61 s | 7.85 s | 19.67 7.85 10.98 9.78 9.33 9.61 9.28 |
+
+`~/projects/clever` (1.68 million files, 199 GB) on an M5 Max, warm cache, tools run in turn
+for 7 rounds with `tools/bench.sh`. The machine was busy (load average about 25), so expect
+lower times on a quiet one. Cold-cache numbers are still to come.
+
+## What it looks like
+
+<p align="center">
+  <img src="assets/demo.svg" alt="dulce output: a tree of the biggest folders with bars and percentages" width="560">
+</p>
 
 ## Why
 
 - **Fast.** Lists folders in parallel and reads a whole batch of entries per system call.
-  1.67 million files take about 4 s, where `dust` takes 6.
+  1.68 million files in about 5 s, faster than dua, pdu, dust and gdu.
 - **Exact.** Totals match `du` to the kilobyte. It counts hard links once and doesn't
   double-count macOS firmlinks. Folders it can't read are flagged, not quietly skipped.
 - **Browsable.** `dulce -i` opens a full-screen browser over the tree it scanned, so moving

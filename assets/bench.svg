@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="340" viewBox="0 0 760 340">
+<rect width="760" height="340" rx="14" fill="#1b1725"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+<text x="28" y="40" font-size="17" fill="#e6e1ee" font-weight="700">median wall time, lower is better</text>
+<text x="104" y="91" font-size="16" text-anchor="end" fill="#f4a6c8" font-weight="700">dulce</text>
+<rect x="120" y="74" width="269.5" height="24" rx="5" fill="#f4a6c8"/>
+<text x="401.5" y="91" font-size="15" fill="#f4a6c8" font-weight="700">4.98 s</text>
+<text x="104" y="137" font-size="16" text-anchor="end" fill="#c9c1d9" font-weight="400">dua</text>
+<rect x="120" y="120" width="297.6" height="24" rx="5" fill="#4a4160"/>
+<text x="429.6" y="137" font-size="15" fill="#9d95b0" font-weight="400">5.50 s</text>
+<text x="104" y="183" font-size="16" text-anchor="end" fill="#c9c1d9" font-weight="400">pdu</text>
+<rect x="120" y="166" width="429.1" height="24" rx="5" fill="#4a4160"/>
+<text x="561.1" y="183" font-size="15" fill="#9d95b0" font-weight="400">7.93 s</text>
+<text x="104" y="229" font-size="16" text-anchor="end" fill="#c9c1d9" font-weight="400">dust</text>
+<rect x="120" y="212" width="451.3" height="24" rx="5" fill="#4a4160"/>
+<text x="583.3" y="229" font-size="15" fill="#9d95b0" font-weight="400">8.34 s</text>
+<text x="104" y="275" font-size="16" text-anchor="end" fill="#c9c1d9" font-weight="400">gdu</text>
+<rect x="120" y="258" width="520.0" height="24" rx="5" fill="#4a4160"/>
+<text x="652.0" y="275" font-size="15" fill="#9d95b0" font-weight="400">9.61 s</text>
+<text x="28" y="320" font-size="12.5" fill="#7d7690">~/projects/clever: 1.68M files, 199 GB · warm cache · median of 7 · M5 Max, busy machine</text>
+</g></svg>
