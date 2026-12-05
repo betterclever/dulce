@@ -37,8 +37,26 @@ suspend fun lister(fs: &mut Fs, work: Channel<Bytes>, back: Channel<Bytes>) {
     if (w.len < 24u64) { go = false } else {
       val nc = ld64(w, 16u64)
       val off = 24u64 + 8u64 * nc
-      val c = fs.scanOpen(ld64(w, 0u64), w.sub(off, w.len - off))
+      // closed first: never the job's own parent, and they free handles for the open
       for (i in 0u64 until nc) { fs.scanClose(ld64(w, 24u64 + 8u64 * i)) }
+      // a name with `/` is a path from the view's folder (its parent's handle was given up):
+      // opened one folder at a time, at most two open at once
+      var base = ld64(w, 0u64)
+      var start = off
+      var c = 0u64
+      for (k in off until w.len) {
+        if (w[k] == 47u8 && c < RETRY) {
+          val d = fs.scanOpen(base, w.sub(start, k - start))
+          if (base != 0u64) { fs.scanClose(base) }
+          base = d
+          c = d
+          start = k + 1u64
+        }
+      }
+      if (c < RETRY) {
+        c = fs.scanOpen(base, w.sub(start, w.len - start))
+        if (base != ld64(w, 0u64) && base != 0u64) { fs.scanClose(base) }
+      }
       var msg = Bytes.withCapacity(4096u64)
       msg.pushLe64(ld64(w, 8u64))
       msg.pushLe64(c)
@@ -74,6 +92,21 @@ suspend fun fan(fs: Fs, d: U64, work: Channel<Bytes>, back: Channel<Bytes>) {
   }
 }
 
+// the path of node `x` from the root's folder (`a/b/x`)
+partial fun relOf(t: &Tree, x: U64): Bytes {
+  var chain = Buf<U64>()
+  var y = x
+  while (y != 0u64) { chain.push(y); y = t.par[y] }
+  var p = Bytes()
+  var j = chain.len
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    p.append(nameOf(t, chain[j]))
+    if (j > 0u64) { p.push(47u8) }
+  }
+  p
+}
+
 // one subfolder of `p` has answered: when it was the last, `p`'s handle is to be closed
 fun answered(p: U64, refs: &mut HashMap<U64, U64>, hnd: &mut HashMap<U64, U64>, closes: &mut Buf<U64>) {
   val r = refs.get(p) ?: 1u64
@@ -96,6 +129,7 @@ suspend fun walk(fs: Fs, fanDepth: U64, oneDev: Bool, t: &mut Tree): U64 {
     frontier.push(0u64)
     var retry = Buf<U64>()
     var hnd = hashMapOf<U64, U64>()     // a listed folder's open handle, while subfolders wait
+    var held = Buf<U64>()               // the folders given a handle in `hnd` (some since closed)
     var refs = hashMapOf<U64, U64>()    // how many of its subfolders have not answered
     var closes = Buf<U64>()
     var links = hashMapOf<U64, U64>()
@@ -114,15 +148,25 @@ suspend fun walk(fs: Fs, fanDepth: U64, oneDev: Bool, t: &mut Tree): U64 {
         val nc = if (closes.len > 64u64) 64u64 else closes.len
         w.pushLe64(nc)
         for (i in 0u64 until nc) { w.pushLe64(closes.pop() ?: 0u64) }
-        if (x == 0u64) { w.push(46u8) } else { w.append(nameOf(t, x)) }
+        if (x == 0u64) { w.push(46u8) }
+        else if (hnd.contains(t.par[x])) { w.append(nameOf(t, x)) }
+        else { w.append(relOf(t, x)) }
         work.send(w)
         idle = idle - 1u64
         busy = busy + 1u64
       }
       if (busy == 0u64) {
         if (retry.len == 0u64) { go = false } else {
-          // nothing else runs: retried folders that fail again would fail forever
-          stuck = stuck + 1u64
+          // nothing else runs, so nothing will free a handle: give up the folders' handles
+          // kept for their subfolders (those are then opened by path), and only when there
+          // are none left count the retries that fail again (they would fail forever)
+          var freed = 0u64
+          while (held.len > 0u64) {
+            val y = held.pop() ?: 0u64
+            val h = hnd.remove(y) ?: 0u64
+            if (h != 0u64) { closes.push(h); freed = freed + 1u64 }
+          }
+          if (freed == 0u64) { stuck = stuck + 1u64 }
           while (retry.len > 0u64) {
             val x = retry.pop() ?: 0u64
             if (stuck > 3u64) {
@@ -182,6 +226,7 @@ suspend fun walk(fs: Fs, fanDepth: U64, oneDev: Bool, t: &mut Tree): U64 {
           }
           if (subs == 0u64) { closes.push(c) } else {
             hnd.insert(x, c)
+            held.push(x)
             refs.insert(x, subs)
           }
           if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
