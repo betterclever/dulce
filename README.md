@@ -1,97 +1,114 @@
 # dulce
 
-How much space, and where: a disk-usage tool written in [CleverLang](../cleverlang).
+**The sweetest disk usage.** Like `du`, but fast, exact, and safe to hand to an agent.
+
+Written in [CleverLang](https://github.com/cleverlang/cleverlang).
 
 ```
-dulce ~/projects            # the biggest entries as a tree
-dulce -i ~/projects         # browse: arrows move, → opens, ← goes up, s sorts, a apparent size, y copies, p prints the path
-dulce --json -n 50 ~/data   # JSON lines, for scripts and agents
-dulce --plan ~/p ~/p/a ~/p/b > plan.jsonl   # what removing a and b means, as they are now
-dulce --apply ~/p < plan.jsonl              # check again, then move them to the Trash
+$ dulce cleverlang
+ 2.1G  ████████████████████ 100%  cleverlang
+ 1.5G  ██████████████▏       71%  ├─ .lake/
+ 1.5G  ██████████████▏       71%  │  └─ build/
+ 859M  ███████▊              39%  │     ├─ lib/
+ 847M  ███████▊              38%  │     │  └─ Clever/
+ 285M  ██▌                   13%  │     │     ├─ Flow/
+ 242M  ██▏                   11%  │     │     └─ Kernel/
+ 502M  ████▌                 23%  │     ├─ bin/
+ 190M  █▋                     8%  │     └─ ir/
+ 410M  ███▊                  18%  └─ out/
+ 260M  ██▍                   11%     └─ difftest/
+2.1G in 23,262 files, 2,114 folders · 0.027 s
 ```
 
-- **Fast.** 8 tasks list directories in parallel, a whole batch of entries (names, sizes,
-  inodes, times) per system call (`getattrlistbulk` on macOS; `readdir` + `fstatat`
-  elsewhere). A coordinator task hands a directory only to an idle lister and builds the tree
-  as listings arrive, one message per directory.
-- **Confined; read-only unless applying a plan.** The compiler reports that the only host
-  capabilities `main` can reach are the file system, standard input and output, and the
-  clock: no network (`clever trust src/main.clvr --sandbox`, or `clever c ... --exe --sandbox
-  --print-sandbox`). The process starts with the whole file system as its root (`bin/dulce`
-  sets `CLEVER_ROOT=/`), and `main` narrows it at once: to `fs.under(PATH).readOnly()` for
-  everything but `--apply`, which gets a writable view of PATH and of the Trash folder only.
-  The runtime enforces a view: a read-only one refuses to open a file for writing (so nothing
-  can be written or truncated) and refuses every delete, rename and new folder, and every
-  view opens each folder by name, relative to its parent's handle, without following
-  symbolic links, so nothing outside it is opened. These checks live in CleverLang's runtime,
-  not in the type system, and dulce is not run under a kernel sandbox.
-- **Exact.** Totals are space used on disk (`-s`: file lengths), each hard-linked file counted
-  once, like `du`. Unreadable folders are marked and counted, never silently dropped.
+## Why
+
+- **Fast.** Lists folders in parallel and reads a whole batch of entries per system call.
+  1.67 million files take about 4 s, where `dust` takes 6.
+- **Exact.** Totals match `du` to the kilobyte. It counts hard links once and doesn't
+  double-count macOS firmlinks. Folders it can't read are flagged, not quietly skipped.
+- **Browsable.** `dulce -i` opens a full-screen browser over the tree it scanned, so moving
+  around is instant.
+- **Agent-safe.** Output can be JSON. Deleting is two steps: a plan, then an apply that
+  re-checks everything before it touches anything.
+- **Read-only by default.** dulce only reads below the folder you give it. Only `--apply`
+  can change anything.
+
+## Usage
+
+```sh
+dulce                      # the current folder
+dulce ~/projects           # biggest entries as a tree, as many as fit the terminal
+dulce -n 50 -d 3 ~/data    # 50 lines, at most 3 levels deep
+dulce -s ~/data            # apparent size (file lengths) instead of disk usage
+dulce -f ~/data            # file counts instead of bytes
+dulce -x /                 # stay on one file system
+dulce -i ~/projects        # browse
+dulce --json -n 100 ~/data # JSON lines
+```
+
+### Browse (`-i`)
+
+| Key | Does |
+| --- | --- |
+| `↑` `↓` or `k` `j` | move |
+| `→` or `enter` | open folder |
+| `←` or `h` | go up |
+| `s` | sort: size, name, newest |
+| `a` | disk usage / apparent size |
+| `y` | copy path to clipboard |
+| `p` | quit and print path |
+| `q` | quit |
+
+### Cleaning up (`--plan` / `--apply`)
+
+```sh
+dulce --plan ~/p ~/p/node_modules ~/p/build > plan.jsonl   # changes nothing
+dulce --apply ~/p < plan.jsonl                             # moves them to the Trash
+dulce --apply --permanent ~/p < plan.jsonl                 # deletes instead
+```
+
+The plan records each entry's inode, mtime and size. `--apply` checks all of it again and
+refuses the whole plan if anything changed: a file edited, a folder swapped, something new
+inside. It also refuses entries outside the folder and anything with a mount inside.
+Symbolic links are removed, never followed. To keep an entry, delete its line from the plan.
 
 ## Options
 
-`-n N` lines (default: the terminal's height), `-d N` depth, `-s` apparent size, `-f` file
-counts, `-x` one file system, `-j N` listing tasks, `-i` browse, `--json`, `--color` /
-`--no-color`, `--plan`, `--apply`, `--permanent`, `--trash DIR`.
+| Flag | |
+| --- | --- |
+| `-n N` | show the N biggest entries (default: terminal height) |
+| `-d N` | at most N levels deep |
+| `-s`, `--apparent` | file lengths instead of disk usage |
+| `-f`, `--files` | count files instead of bytes |
+| `-x`, `--one-file-system` | stay on PATH's file system |
+| `-i`, `--browse` | interactive browser |
+| `-j N` | parallel listers: 1, 2, 4, 8 (default), 16, 32 |
+| `--json` | JSON lines |
+| `--plan PATH ENTRY...` | write a removal plan |
+| `--apply PATH < PLAN` | re-check, then move to the Trash |
+| `--permanent` | with `--apply`: delete instead |
+| `--trash DIR` | Trash folder (default `~/.Trash`) |
+| `--color` / `--no-color` | |
 
-## Removing: plan, then apply
+## Install
 
-For agents (and people) that should not delete what they have not looked at.
-
-- `dulce --plan PATH ENTRY...` changes nothing. It prints one JSON line for PATH (device,
-  inode) and one per entry: kind, device, inode, mtime, and the bytes, length, files and
-  folders below it. It refuses entries outside PATH, PATH itself, entries inside other
-  entries, and anything holding an unreadable folder or another file system (a mount).
-- `dulce --apply PATH < PLAN` reads the plan's lines unchanged; drop a line to keep that
-  entry. It checks every entry again before changing anything: same device, inode, kind and
-  mtime, same totals below it (by the same code as the plan), and still nothing unreadable or
-  mounted below it. One difference refuses the whole plan and nothing changes (exit 3). Then
-  each entry is moved into the Trash (`~/.Trash`, or `--trash DIR`), never replacing anything
-  there: a taken name becomes "name 2.ext". It prints one JSON line per entry, with the name
-  it got in the Trash. An entry on another file system than the Trash fails and names
-  `--permanent`.
-- `--apply --permanent` removes instead: a folder's contents first, a symbolic link itself and
-  never what it points to, never crossing into a mounted file system.
-
-The Trash move is `renameatx_np(RENAME_EXCL)` (`renameat2(RENAME_NOREPLACE)` on Linux)
-between two views, through the runtime's `Fs.moveTo`; the removal is `Fs.scanUnlink`, by name
-in an open folder. On macOS without Full Disk Access, `~/.Trash` can be entered but not listed;
-the runtime then opens it search-only (`O_SEARCH`), which is all a move into it needs.
-
-Checked in scratch copies of the generated tree: a change to a file inside a planned folder,
-a touched mtime, a same-name replacement (another inode), a plan for another PATH, a line
-edited to `../victim` and overlapping entries are all refused with nothing changed; a mounted
-disk image inside a folder is refused at plan time; links to a folder outside PATH are moved
-or removed as links and the folder is untouched; the 300-deep tree and 20,000 files are
-removed in 0.9 s; the other name of a hard-linked file keeps its data; Trash name clashes get
-"odd 2" and "sparse 2"; a move from a mounted volume fails and names `--permanent`.
-
-## Build
+dulce needs a CleverLang compiler with the file-listing runtime
+([cleverlang#16](https://github.com/cleverlang/cleverlang/pull/16)) until that lands.
 
 ```sh
-tools/build.sh     # out/dulce; needs the cleverlang build with Fs.scanOpen (branch feat/fs-dir-cursors)
-bin/dulce PATH     # runs out/dulce with / as the capability root and PATH resolved physically
+git clone https://github.com/betterclever/dulce && cd dulce
+CLEVER_BIN=/path/to/clever tools/build.sh
+bin/dulce ~
 ```
 
-## Checked
+macOS and Linux.
 
-Totals and entry lists equal `du -sk` and `find` on a generated tree with hard links,
-symbolic links (to files, folders and nowhere), a 1 GB sparse file, an unreadable folder,
-names with newlines, tabs, quotes and non-ASCII, 300 nested folders and a folder of 20,000
-files, and on real trees of up to 1.67 million files.
+## Notes
 
-`-s` is the sum of file lengths, each hard-linked file once. `du -A` is a little higher on
-the same tree: it rounds every entry up to 512 bytes and adds folders' own lengths (977,644K
-against dulce's 976,860K on the generated tree; that rule reproduces du's figure exactly).
-`-f` equals `find PATH ! -type d -print0` counted.
-
-With `-x`, the folders on another file system (six in macOS's `/System/Volumes`) are the
-ones `du -x` leaves out, and the unreadable count equals du's (789 there). A folder met twice
-by device and inode (macOS firmlinks: `/Users` is also `/System/Volumes/Data/Users`) is
-counted once and marked "counted elsewhere"; a whole-disk scan of `/` (15.2 million files)
-takes 56 s with a 1.5 GB peak.
-
-The default of 8 listing tasks was measured on an 18-core M-series Mac (6 performance cores),
-warm cache, alternating runs: 1.67 million files take 15–20 s with `-j 1`, 6.0 s with 4,
-4.0–4.5 s with 8, 3.8–4.5 s with 16; the 13.5-million-file data volume takes 38–51 s with 8
-and 43–57 s with 16, with half the system time at 8.
+- `-s` adds up exact file lengths. `du -A` comes out slightly higher because it rounds each
+  file up to 512 bytes and counts folder sizes too.
+- How the folder restriction works: the CleverLang runtime only lets dulce open folders
+  below PATH, one name at a time, without following links. It isn't a kernel sandbox.
+  dulce can't reach the network at all; the compiler confirms it
+  (`clever trust src/main.clvr --sandbox`).
+- `tools/bench.sh` times dulce against dust, dua, gdu and pdu.
