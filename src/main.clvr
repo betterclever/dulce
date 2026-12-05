@@ -14,9 +14,14 @@ fun usage(o: &mut Out) {
   o.write(b"  -i, --browse       browse interactively: arrows move, open and go up\n")
   o.write(b"  -j N               listing tasks: 1, 2, 4, 8 (default), 16 or 32\n")
   o.write(b"      --json         the shown entries as JSON lines, for scripts and agents\n")
+  o.write(b"      --plan PATH ENTRY...    a removal plan: JSON lines naming each entry as it is now\n")
+  o.write(b"      --apply PATH < PLAN     check every entry again, then move them to the Trash\n")
+  o.write(b"      --permanent             with --apply: remove instead (folder contents too)\n")
+  o.write(b"      --trash DIR             the Trash folder (default ~/.Trash)\n")
   o.write(b"      --color, --no-color\n")
   o.write(b"  -h, --help\n\n")
-  o.write(b"dulce reads only below PATH and never writes: its file system view is read-only.\n")
+  o.write(b"dulce reads only below PATH. Only --apply can change anything: its view of PATH is\n")
+  o.write(b"writable, every other view is read-only, and it refuses a plan that is not what it finds.\n")
 }
 
 fun num(a: &Bytes): U64 {
@@ -49,6 +54,12 @@ suspend fun main(io: Io): U8 {
   var path = Bytes()
   var shown = Bytes()
   var havePath = false
+  var oPlan = false
+  var oApply = false
+  var oPermanent = false
+  var trash = Bytes()
+  var eb = Bytes()          // --entry paths, back to back
+  var ei = Buf<U64>()       // each: offset << 16 | length
   var i = 0u64
   while (i < args.len()) decreases (args.len() - i) {
     val a = args.bytes(i)
@@ -59,13 +70,22 @@ suspend fun main(io: Io): U8 {
     else if (a == b"-x" || a == b"--one-file-system") { oOneDev = true }
     else if (a == b"--json") { oJson = true }
     else if (a == b"-i" || a == b"--browse") { oBrowse = true }
+    else if (a == b"--plan") { oPlan = true }
+    else if (a == b"--apply") { oApply = true }
+    else if (a == b"--permanent") { oPermanent = true }
     else if (a == b"--color") { oColor = 1u64 }
     else if (a == b"--no-color" || a == b"-c") { oColor = 0u64 }
-    else if (a == b"-n" || a == b"-d" || a == b"-j" || a == b"--as") {
+    else if (a == b"-n" || a == b"-d" || a == b"-j" || a == b"--as" || a == b"--trash" || a == b"--entry") {
       if (i >= args.len()) { usage(eout); return 2u8 }
       val v = args.bytes(i)
       i = i + 1u64
-      if (a == b"--as") { shown = v } else {
+      if (a == b"--as") { shown = v }
+      else if (a == b"--trash") { trash = v }
+      else if (a == b"--entry") {
+        if (v.len > 65535u64) { eout.println(b"dulce: entry too long"); return 2u8 }
+        ei.push((eb.len << 16u64) | v.len)
+        eb.append(v)
+      } else {
         val x = num(v)
         if (x == 0xffffffffffffffffu64) { eout.write(b"dulce: not a number: "); eout.println(v); return 2u8 }
         if (a == b"-n") { oLines = x }
@@ -86,6 +106,12 @@ suspend fun main(io: Io): U8 {
     } else { path = a; havePath = true }
   }
   if (shown.len == 0u64) { shown = if (havePath) path.share() else b"." }
+  if (oPlan || oApply) {
+    if (oPlan && oApply) { eout.println(b"dulce: --plan or --apply, not both"); return 2u8 }
+    var inq = inp
+    return act(out, eout, inq, fs0, oApply, oPermanent, if (havePath) path.share() else b".", trash, eb, ei)
+  }
+  if (ei.len > 0u64 || oPermanent) { eout.println(b"dulce: entries and --permanent go with --plan and --apply"); return 2u8 }
 
   val term = out.term()
   val color = oColor == 1u64 || (oColor == 2u64 && term != 0u64 && !oJson)

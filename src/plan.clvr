@@ -1,0 +1,544 @@
+package dulce
+import std.*
+
+// ---- plan and apply: removing what was proposed, only as it was seen --------------------
+//
+// `dulce --plan PATH ENTRY...` prints a JSON line for PATH (its device and inode) and one for
+// each entry below it: kind, device, inode, mtime and the totals below it (bytes, length,
+// files, folders). Nothing is changed, and the view stays read-only.
+//
+// `dulce --apply PATH [--permanent] < PLAN` reads those lines unchanged (drop lines to keep
+// entries) and checks every entry again before changing anything: the same device and
+// inode, kind and mtime, the same totals (by the same code as the plan), nothing unreadable
+// and no other file system below it, no entry inside another, all below PATH. Any
+// difference refuses the whole plan, and nothing is changed (exit 3). Then each entry is
+// moved into the Trash, never replacing anything there, or with --permanent removed:
+// folder contents first, symbolic links themselves and never what they point to. Only
+// apply's view of PATH is writable.
+
+// what is below a folder; flags: 1 something could not be read, 2 a folder on another file
+// system
+data Stats(val bytes: U64, val length: U64, val files: U64, val folders: U64, val flags: U64,
+           val errors: U64)
+
+// an entry as found now: its listing record (empty: not found) and what is below it
+data Seen(val rec: Bytes, val st: Stats)
+
+fun validRel(p: &Bytes): Bool {
+  if (p.len == 0u64) { return false }
+  var ok = true
+  var start = 0u64
+  for (i in 0u64 until p.len + 1u64) {
+    if (i == p.len || p[i] == 47u8) {
+      val n = i - start
+      if (n == 0u64 || (n == 1u64 && p[start] == 46u8)
+          || (n == 2u64 && p[start] == 46u8 && p[start + 1u64] == 46u8)) { ok = false }
+      start = i + 1u64
+    } else if (p[i] == 0u8) { ok = false }
+  }
+  ok
+}
+
+fun leafStart(p: &Bytes): U64 {
+  var s = 0u64
+  for (i in 0u64 until p.len) { if (p[i] == 47u8) { s = i + 1u64 } }
+  s
+}
+
+fun leafOf(p: &Bytes): Bytes {
+  val s = leafStart(p)
+  var o = Bytes()
+  o.append(p.sub(s, p.len - s))
+  o
+}
+
+fun sameBytes(a: &Bytes, at: U64, b: &Bytes): Bool {
+  if (at + b.len > a.len) { return false }
+  var same = true
+  for (j in 0u64 until b.len) { if (a[at + j] != b[j]) { same = false } }
+  same
+}
+
+// a name pushed onto a stack of names: its bytes, then its length (u16)
+fun pushNm(b: &mut Buf<U8>, s: &Bytes) {
+  b.append(s)
+  b.push((s.len & 255u64).truncU8())
+  b.push(((s.len >> 8u64) & 255u64).truncU8())
+}
+
+fun popNm(b: &mut Buf<U8>): Bytes {
+  val n = b.len
+  val l = b[n - 2u64].toU64() | (b[n - 1u64].toU64() << 8u64)
+  var o = Bytes()
+  o.append(b.sub(n - 2u64 - l, l))
+  b.resize(n - 2u64 - l, 0u8)
+  o
+}
+
+// a scan handle on the folder holding `rel`'s last component: 0 for the view's own folder
+// (nothing to close), fsFail when a folder on the way cannot be opened
+partial fun openParent(fs: &mut Fs, rel: &Bytes): U64 {
+  var h = 0u64
+  var start = 0u64
+  var i = 0u64
+  while (i < rel.len && h != fsFail) {
+    if (rel[i] == 47u8) {
+      val c = fs.scanOpen(h, rel.sub(start, i - start))
+      if (h != 0u64) { fs.scanClose(h) }
+      h = if (c >= fsFail - 1u64) fsFail else c
+      start = i + 1u64
+    }
+    i = i + 1u64
+  }
+  h
+}
+
+// the listing record of `leaf` in the folder of handle `ph` (0: the view's own folder), read
+// from a listing of that folder; empty when there is none
+partial fun findRec(fs: &mut Fs, ph: U64, leaf: &Bytes, buf: &mut Bytes): Bytes {
+  var rec = Bytes()
+  val lh = if (ph == 0u64) fs.scanOpen(0u64, b".") else ph
+  if (lh >= fsFail - 1u64) { return rec }
+  var more = true
+  while (more) {
+    val n = fs.scanRead(lh, buf)
+    if (n == 0u64 || n == fsFail || n > buf.len) { more = false } else {
+      var k = 0u64
+      while (k + REC <= n) {
+        val nl = ld16(buf, k + 1u64)
+        if (rec.len == 0u64 && nl == leaf.len && sameBytes(buf, k + REC, leaf)) {
+          rec.append(buf.sub(k, REC + nl))
+        }
+        k = k + REC + nl
+      }
+    }
+  }
+  if (ph == 0u64) { fs.scanClose(lh) }
+  rec
+}
+
+// the folder `leaf` in the folder of handle `ph` (0: the view's own) on device `dev`: the
+// totals of everything below it, or with `del` everything below it removed and then the folder
+// itself. A folder on another device is neither entered nor removed (flag 2). Hard links are
+// counted once, by device and inode, within the folder.
+partial fun visit(fs: &mut Fs, ph: U64, leaf: &Bytes, dev: U64, del: Bool, buf: &mut Bytes): Stats {
+  var bytes = 0u64
+  var length = 0u64
+  var files = 0u64
+  var folders = 0u64
+  var flags = 0u64
+  var errors = 0u64
+  var links = hashMapOf<U64, U64>()
+  var hs = Buf<U64>()        // open folders, the one being visited last
+  var pending = Buf<U64>()   // for each: how many of its subfolders are still to visit
+  var names = Bytes()        // those subfolders' names (pushNm)
+  var own = Bytes()          // the open folders' own names (pushNm)
+  var enter = true
+  var ep = ph
+  var en = Bytes()
+  en.append(leaf)
+  while (enter || hs.len > 0u64) {
+    if (enter) {
+      enter = false
+      val h = fs.scanOpen(ep, en)
+      if (h >= fsFail - 1u64) {
+        flags = flags | 1u64
+        errors = errors + 1u64
+      } else {
+        hs.push(h)
+        pending.push(0u64)
+        pushNm(own, en)
+        var gone = Bytes()     // this folder's other entries, removed once it is read (del)
+        var subs = 0u64
+        // a mount point's own entry carries its parent's device, the entries inside it the
+        // mounted file system's: a folder listing another device is not entered (or removed)
+        var foreign = false
+        var more = true
+        while (more) {
+          val n = fs.scanRead(h, buf)
+          if (n == 0u64 || n == fsFail || n > buf.len) {
+            if (n != 0u64) { flags = flags | 1u64; errors = errors + 1u64 }
+            more = false
+          } else {
+            var k = 0u64
+            while (k + REC <= n) {
+              val kind = buf[k]
+              val nl = ld16(buf, k + 1u64)
+              if (ld32(buf, k + 7u64) != dev) {
+                if (!foreign) { flags = flags | 2u64; errors = errors + 1u64 }
+                foreign = true
+              } else if (kind == 2u8) {
+                folders = folders + 1u64
+                bytes = bytes + ld64(buf, k + 11u64)
+                pushNm(names, buf.sub(k + REC, nl))
+                subs = subs + 1u64
+              } else {
+                var alloc = ld64(buf, k + 11u64)
+                var len = ld64(buf, k + 19u64)
+                if (ld32(buf, k + 3u64) > 1u64) {
+                  val key = ld64(buf, k + 27u64) ^ (ld32(buf, k + 7u64) << 44u64)
+                  if (links.contains(key)) { alloc = 0u64; len = 0u64 } else { links.insert(key, 1u64) }
+                }
+                bytes = bytes + alloc
+                length = length + len
+                files = files + 1u64
+                if (del) { pushNm(gone, buf.sub(k + REC, nl)) }
+              }
+              k = k + REC + nl
+            }
+          }
+        }
+        if (foreign) {
+          // nothing of another file system is counted, entered or removed
+          gone = Bytes()
+          while (subs > 0u64) { val z = popNm(names); subs = subs - 1u64 }
+        }
+        pending[pending.len - 1u64] = subs
+        while (gone.len > 0u64) {
+          val g = popNm(gone)
+          if (fs.scanUnlink(h, g, 0u64) != 0u64) { errors = errors + 1u64 }
+        }
+      }
+    } else {
+      val top = hs.len - 1u64
+      if (pending[top] == 0u64) {
+        val h = hs.pop() ?: 0u64
+        pending.pop()
+        val nm = popNm(own)
+        fs.scanClose(h)
+        val parent = if (hs.len > 0u64) hs[hs.len - 1u64] else ph
+        if (del && fs.scanUnlink(parent, nm, 1u64) != 0u64) { errors = errors + 1u64 }
+      } else {
+        pending[top] = pending[top] - 1u64
+        en = popNm(names)
+        ep = hs[top]
+        enter = true
+      }
+    }
+  }
+  Stats(bytes, length, files, folders, flags, errors)
+}
+
+// the entry `rel` below the view as it is now
+partial fun seen(fs: &mut Fs, rel: &Bytes, buf: &mut Bytes): Seen {
+  val none = Stats(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  val ph = openParent(fs, rel)
+  if (ph == fsFail) { return Seen(Bytes(), none) }
+  val leaf = leafOf(rel)
+  val rec = findRec(fs, ph, leaf, buf)
+  var st = none
+  if (rec.len > 0u64) {
+    if (rec[0u64] == 2u8) {
+      val s = visit(fs, ph, leaf, ld32(rec, 7u64), false, buf)
+      st = Stats(s.bytes + ld64(rec, 11u64), s.length, s.files, s.folders, s.flags, s.errors)
+    } else { st = Stats(ld64(rec, 11u64), ld64(rec, 19u64), 1u64, 0u64, 0u64, 0u64) }
+  }
+  if (ph != 0u64) { fs.scanClose(ph) }
+  Seen(rec, st)
+}
+
+fun kindName(k: U8): Bytes =
+  if (k == 2u8) b"folder" else if (k == 1u8) b"file" else if (k == 3u8) b"link" else b"other"
+
+fun entryAt(eb: &Bytes, ei: &Buf<U64>, j: U64): Bytes {
+  var o = Bytes()
+  o.append(eb.sub(ei[j] >> 16u64, ei[j] & 65535u64))
+  o
+}
+
+// `a` is `b`, or inside it
+fun within(a: &Bytes, b: &Bytes): Bool =
+  sameBytes(a, 0u64, b) && (a.len == b.len || (a.len > b.len && a[b.len] == 47u8))
+
+fun pushField(o: &mut Buf<U8>, key: &Bytes, v: U64) {
+  o.append(b",\"")
+  o.append(key)
+  o.append(b"\":")
+  pushDec(o, v)
+}
+
+partial fun plan(out: &mut Out, eout: &mut Out, fs: &mut Fs, rootRel: &Bytes, rid: &Bytes,
+                 eb: &Bytes, ei: &Buf<U64>, buf: &mut Bytes): U8 {
+  if (ei.len == 0u64) { eout.println(b"dulce: --plan: no entries"); return 2u8 }
+  var o = Bytes()
+  o.append(b"{\"plan\":\"dulce\",\"root\":")
+  var root = Bytes()
+  root.push(47u8)
+  root.append(rootRel)
+  pushJsonStr(o, root)
+  pushField(o, b"dev", ld32(rid, 7u64))
+  pushField(o, b"ino", ld64(rid, 27u64))
+  o.append(b"}\n")
+  var bad = 0u64
+  for (j in 0u64 until ei.len) {
+    val rel = entryAt(eb, ei, j)
+    var why = Bytes()
+    if (!validRel(rel)) { why = b"not a path below PATH" }
+    else {
+      for (i in 0u64 until ei.len) {
+        val other = entryAt(eb, ei, i)
+        if (i != j && within(rel, other)) { why = b"inside another entry (or the same)" }
+      }
+    }
+    if (why.len == 0u64) {
+      val s = seen(fs, rel, buf)
+      if (s.rec.len == 0u64) { why = b"not found" }
+      else if (s.st.flags != 0u64) {
+        why = if ((s.st.flags & 2u64) != 0u64) b"holds a folder on another file system" else b"holds something unreadable"
+      } else {
+        o.append(b"{\"path\":")
+        pushJsonStr(o, rel)
+        o.append(b",\"kind\":\"")
+        o.append(kindName(s.rec[0u64]))
+        o.push(34u8)
+        pushField(o, b"dev", ld32(s.rec, 7u64))
+        pushField(o, b"ino", ld64(s.rec, 27u64))
+        pushField(o, b"mtime", ld64(s.rec, 35u64))
+        pushField(o, b"bytes", s.st.bytes)
+        pushField(o, b"length", s.st.length)
+        pushField(o, b"files", s.st.files)
+        pushField(o, b"folders", s.st.folders)
+        o.append(b"}\n")
+      }
+    }
+    if (why.len > 0u64) {
+      bad = bad + 1u64
+      var m = Bytes()
+      m.append(b"dulce: --plan: ")
+      pushName(m, rel)
+      m.append(b": ")
+      m.append(why)
+      eout.println(m)
+    }
+  }
+  if (bad > 0u64) { return 3u8 }
+  out.write(o)
+  0u8
+}
+
+// ---- reading a plan back: exactly the lines `plan` writes ----------------------------------
+
+fun lit(l: &Bytes, at: U64, s: &Bytes): U64 =
+  if (at != fsFail && sameBytes(l, at, s)) at + s.len else fsFail
+
+fun hexv(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) (c - 48u8).toU64() else if (c >= 97u8 && c <= 102u8) (c - 87u8).toU64() else 16u64
+
+partial fun numAt(l: &Bytes, at: U64): (U64, U64) {
+  if (at == fsFail) { return (0u64, fsFail) }
+  var v = 0u64
+  var k = at
+  while (k < l.len && l[k] >= 48u8 && l[k] <= 57u8 && v < 1000000000000000000u64) {
+    v = v * 10u64 + (l[k] - 48u8).toU64()
+    k = k + 1u64
+  }
+  if (k == at) (0u64, fsFail) else (v, k)
+}
+
+// a JSON string as `pushJsonStr` writes it (\" \\ \u00XX, other bytes as they are) into `o`
+partial fun strAt(l: &Bytes, at: U64, o: &mut Buf<U8>): U64 {
+  if (at == fsFail || at >= l.len || l[at] != 34u8) { return fsFail }
+  var k = at + 1u64
+  var r = fsFail
+  var go = true
+  while (go && k < l.len) {
+    val c = l[k]
+    if (c == 34u8) { r = k + 1u64; go = false }
+    else if (c == 92u8) {
+      if (k + 1u64 < l.len && (l[k + 1u64] == 34u8 || l[k + 1u64] == 92u8)) {
+        o.push(l[k + 1u64])
+        k = k + 2u64
+      } else if (k + 5u64 < l.len && l[k + 1u64] == 117u8 && l[k + 2u64] == 48u8 && l[k + 3u64] == 48u8
+                 && hexv(l[k + 4u64]) < 16u64 && hexv(l[k + 5u64]) < 16u64) {
+        o.push(((hexv(l[k + 4u64]) << 4u64) | hexv(l[k + 5u64])).truncU8())
+        k = k + 6u64
+      } else { go = false }
+    } else if (c < 32u8) { go = false }
+    else { o.push(c); k = k + 1u64 }
+  }
+  r
+}
+
+fun trashName(leaf: &Bytes, k: U64): Bytes {
+  var o = Bytes()
+  if (k == 1u64) { o.append(leaf); return o }
+  var dot = 0u64
+  for (i in 1u64 until leaf.len) { if (leaf[i] == 46u8) { dot = i } }
+  val cut = if (dot == 0u64) leaf.len else dot
+  o.append(leaf.sub(0u64, cut))
+  o.push(32u8)
+  pushDec(o, k)
+  o.append(leaf.sub(cut, leaf.len - cut))
+  o
+}
+
+partial fun refuse(eout: &mut Out, rel: &Bytes, why: &Bytes) {
+  var m = Bytes()
+  m.append(b"dulce: --apply: refused: ")
+  pushName(m, rel)
+  m.append(b": ")
+  m.append(why)
+  eout.println(m)
+}
+
+partial fun apply(out: &mut Out, eout: &mut Out, inp: &mut In, fs: &mut Fs, tr: &mut Fs,
+                  permanent: Bool, rootRel: &Bytes, rid: &Bytes, buf: &mut Bytes): U8 {
+  var text = Bytes()
+  var c = inp.readByte()
+  while (c != 256u64) { text.push(c.truncU8()); c = inp.readByte() }
+  // the lines
+  var ls = Buf<U64>()
+  var start = 0u64
+  for (i in 0u64 until text.len + 1u64) {
+    if (i == text.len || text[i] == 10u8) {
+      if (i > start) { ls.push((start << 24u64) | (i - start)) }
+      start = i + 1u64
+    }
+  }
+  if (ls.len < 2u64) { eout.println(b"dulce: --apply: no plan on standard input (dulce --plan writes one)"); return 2u8 }
+  // the root
+  var head = Bytes()
+  head.append(text.sub(ls[0u64] >> 24u64, ls[0u64] & 0xffffffu64))
+  var root = Bytes()
+  var at = strAt(head, lit(head, 0u64, b"{\"plan\":\"dulce\",\"root\":"), root)
+  val (dv, a1) = numAt(head, lit(head, at, b",\"dev\":"))
+  val (ino, a2) = numAt(head, lit(head, a1, b",\"ino\":"))
+  at = lit(head, a2, b"}")
+  var here = Bytes()
+  here.push(47u8)
+  here.append(rootRel)
+  if (at != head.len) { eout.println(b"dulce: --apply: the first line is not a dulce plan's"); return 2u8 }
+  if (root != here) { eout.println(b"dulce: --apply: the plan is for another PATH"); return 3u8 }
+  if (dv != ld32(rid, 7u64) || ino != ld64(rid, 27u64)) {
+    eout.println(b"dulce: --apply: PATH is not the folder the plan was made for")
+    return 3u8
+  }
+  // the entries, each checked again
+  var eb = Bytes()
+  var ei = Buf<U64>()
+  var kinds = Buf<U8>()
+  var devs = Buf<U64>()
+  var inos = Buf<U64>()
+  var bad = 0u64
+  for (j in 1u64 until ls.len) {
+    var l = Bytes()
+    l.append(text.sub(ls[j] >> 24u64, ls[j] & 0xffffffu64))
+    var rel = Bytes()
+    var kind = Bytes()
+    var p = strAt(l, lit(l, 0u64, b"{\"path\":"), rel)
+    p = strAt(l, lit(l, p, b",\"kind\":"), kind)
+    val (pd, p1) = numAt(l, lit(l, p, b",\"dev\":"))
+    val (pi, p2) = numAt(l, lit(l, p1, b",\"ino\":"))
+    val (pm, p3) = numAt(l, lit(l, p2, b",\"mtime\":"))
+    val (pb, p4) = numAt(l, lit(l, p3, b",\"bytes\":"))
+    val (pl, p5) = numAt(l, lit(l, p4, b",\"length\":"))
+    val (pf, p6) = numAt(l, lit(l, p5, b",\"files\":"))
+    val (pg, p7) = numAt(l, lit(l, p6, b",\"folders\":"))
+    val end = lit(l, p7, b"}")
+    if (end != l.len || !validRel(rel) || rel.len > 65535u64) {
+      bad = bad + 1u64
+      refuse(eout, l, b"not a line of a dulce plan")
+    } else {
+      ei.push((eb.len << 16u64) | rel.len)
+      eb.append(rel)
+      val s = seen(fs, rel, buf)
+      var why = Bytes()
+      if (s.rec.len == 0u64) { why = b"not found" }
+      else if (ld32(s.rec, 7u64) != pd || ld64(s.rec, 27u64) != pi) { why = b"another file or folder by that name now" }
+      else if (kindName(s.rec[0u64]) != kind) { why = b"another kind now" }
+      else if (ld64(s.rec, 35u64) != pm) { why = b"modified since the plan" }
+      else if (s.st.flags != 0u64) { why = b"holds something unreadable or another file system" }
+      else if (s.st.bytes != pb || s.st.length != pl || s.st.files != pf || s.st.folders != pg) {
+        why = b"what is inside it changed since the plan"
+      }
+      kinds.push(if (s.rec.len > 0u64) s.rec[0u64] else 0u8)
+      devs.push(pd)
+      inos.push(pi)
+      if (why.len > 0u64) { bad = bad + 1u64; refuse(eout, rel, why) }
+    }
+  }
+  for (j in 0u64 until ei.len) {
+    for (i in 0u64 until ei.len) {
+      if (i != j && within(entryAt(eb, ei, j), entryAt(eb, ei, i))) {
+        bad = bad + 1u64
+        refuse(eout, entryAt(eb, ei, j), b"inside another entry (or the same)")
+      }
+    }
+  }
+  if (bad > 0u64) {
+    eout.println(b"dulce: --apply: nothing was changed")
+    return 3u8
+  }
+  // each entry, still the one checked, to the Trash or removed
+  var o = Bytes()
+  var failed = 0u64
+  for (j in 0u64 until ei.len) {
+    val rel = entryAt(eb, ei, j)
+    val leaf = leafOf(rel)
+    var why = Bytes()
+    var as = Bytes()
+    val ph = openParent(fs, rel)
+    val rec = if (ph == fsFail) Bytes() else findRec(fs, ph, leaf, buf)
+    if (rec.len == 0u64 || ld32(rec, 7u64) != devs[j] || ld64(rec, 27u64) != inos[j] || rec[0u64] != kinds[j]) {
+      why = b"changed while applying"
+    } else if (permanent) {
+      if (kinds[j] == 2u8) {
+        val s = visit(fs, ph, leaf, devs[j], true, buf)
+        if (s.errors > 0u64) { why = b"not everything could be removed" }
+      } else if (fs.scanUnlink(ph, leaf, 0u64) != 0u64) { why = b"could not be removed" }
+    } else {
+      var k = 1u64
+      var go = true
+      while (go && k < 10000u64) {
+        val nm = trashName(leaf, k)
+        val r = fs.moveTo(rel, tr, nm)
+        if (r == 0u64) { as = nm; go = false }
+        else if (r == fsFail - 1u64) { k = k + 1u64 }
+        else {
+          why = if (r == fsFail - 2u64) b"on another file system than the Trash (--permanent removes it)" else b"could not be moved to the Trash"
+          go = false
+        }
+      }
+      if (go) { why = b"no free name in the Trash" }
+    }
+    if (ph != 0u64 && ph != fsFail) { fs.scanClose(ph) }
+    o.append(b"{\"path\":")
+    pushJsonStr(o, rel)
+    if (why.len > 0u64) {
+      failed = failed + 1u64
+      o.append(b",\"result\":\"failed\",\"why\":")
+      pushJsonStr(o, why)
+    } else if (permanent) { o.append(b",\"result\":\"removed\"") }
+    else {
+      o.append(b",\"result\":\"trashed\",\"as\":")
+      pushJsonStr(o, as)
+    }
+    o.append(b"}\n")
+  }
+  out.write(o)
+  if (failed > 0u64) 1u8 else 0u8
+}
+
+// --plan and --apply: the views they need, split from the whole file system `fs0`
+partial fun act(out: &mut Out, eout: &mut Out, inp: &mut In, fs0: Fs, applying: Bool,
+                permanent: Bool, rootRel: &Bytes, trashRel: &Bytes, eb: &Bytes, ei: &Buf<U64>): U8 {
+  if (!validRel(rootRel)) { eout.println(b"dulce: --plan and --apply need a PATH below /"); return 2u8 }
+  val (a, r) = fs0.split()
+  val (b, c) = r.split()
+  var idv = a.readOnly()
+  var buf = Bytes.zeros(CHUNK)
+  // PATH's own record, from its parent's listing
+  val ph = openParent(idv, rootRel)
+  val rid = if (ph == fsFail) Bytes() else findRec(idv, ph, leafOf(rootRel), buf)
+  if (ph != 0u64 && ph != fsFail) { idv.scanClose(ph) }
+  if (rid.len == 0u64 || rid[0u64] != 2u8) { eout.println(b"dulce: PATH is not a folder"); return 2u8 }
+  if (!applying) {
+    var fs = b.under(rootRel).readOnly()
+    var tr = c.readOnly()
+    return plan(out, eout, fs, rootRel, rid, eb, ei, buf)
+  }
+  if (!permanent && !validRel(trashRel)) { eout.println(b"dulce: --apply: no Trash folder (--trash DIR)"); return 2u8 }
+  var fs = b.under(rootRel)
+  var tr = if (permanent) c.readOnly() else c.under(trashRel)
+  apply(out, eout, inp, fs, tr, permanent, rootRel, rid, buf)
+}
