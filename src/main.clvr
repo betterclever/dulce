@@ -11,6 +11,7 @@ fun usage(o: &mut Out) {
   o.write(b"  -s, --apparent     file lengths instead of space used on disk\n")
   o.write(b"  -f, --files        count files instead of bytes\n")
   o.write(b"  -x, --one-file-system  stay on PATH's file system\n")
+  o.write(b"  -i, --browse       browse interactively: arrows move, open and go up\n")
   o.write(b"  -j N               listing tasks: 1, 2, 4, 8, 16 (default) or 32\n")
   o.write(b"      --json         the shown entries as JSON lines, for scripts and agents\n")
   o.write(b"      --color, --no-color\n")
@@ -41,6 +42,7 @@ suspend fun main(io: Io): U8 {
   var oColor = 2u64
   var oCounts = false
   var oJson = false
+  var oBrowse = false
   var oFan = 4u64
   var path = Bytes()
   var shown = Bytes()
@@ -54,6 +56,7 @@ suspend fun main(io: Io): U8 {
     else if (a == b"-f" || a == b"--files") { oCounts = true }
     else if (a == b"-x" || a == b"--one-file-system") { oOneDev = true }
     else if (a == b"--json") { oJson = true }
+    else if (a == b"-i" || a == b"--browse") { oBrowse = true }
     else if (a == b"--color") { oColor = 1u64 }
     else if (a == b"--no-color" || a == b"-c") { oColor = 0u64 }
     else if (a == b"-n" || a == b"-d" || a == b"-j" || a == b"--as") {
@@ -95,6 +98,14 @@ suspend fun main(io: Io): U8 {
   val root = fs.scanOpen(0u64, b".")
   if (root == fsFail) { eout.write(b"dulce: cannot read "); eout.println(shown); return 1u8 }
 
+  val tty = term != 0u64 && !oJson
+  if (tty) {
+    var m = Bytes()
+    m.append(b"\x1b[2mscanning ")
+    pushName(m, shown)
+    m.append(b"\xe2\x80\xa6\x1b[0m\r")
+    out.write(m)
+  }
   var t = newTree(shown)
   var errors = 0u64
   val workers = 1u64 << oFan
@@ -160,7 +171,13 @@ suspend fun main(io: Io): U8 {
   }
   total(t)
   val t1 = clock.now()
+  if (tty) { out.write(b"\x1b[2K\r") }
 
+  if (oBrowse) {
+    var inq = inp
+    val kb = kidsOf(t)
+    return browse(out, inq, t, kb, oApparent)
+  }
   val key = if (oCounts) t.cnt.share() else if (oApparent) t.app.share() else t.size.share()
   val kids = kidsOf(t)
   val dep = depths(t)

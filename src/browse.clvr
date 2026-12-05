@@ -1,0 +1,168 @@
+package dulce
+import std.*
+
+// ---- the interactive browser (dulce -i) --------------------------------------------------
+//
+// Full screen on the alternate screen, keys read raw from standard input. Everything shown is
+// the tree already scanned, so moving around costs nothing.
+
+fun esc(o: &mut Buf<U8>, s: &Bytes) { o.push(27u8); o.push(91u8); o.append(s) }
+
+fun pushU(o: &mut Buf<U8>, v: U64) { pushDec(o, v) }
+
+// the children of `x` ordered by the sort: 0 size, 1 name, 2 newest first
+fun sortedKids(t: &Tree, key: &Buf<U64>, kids: &Kids, x: U64, mode: U64): Buf<U64> {
+  var cs = Buf<U64>()
+  for (j in kids.first[x] until kids.first[x + 1u64]) { cs.push(kids.list[j]) }
+  if (mode == 0u64) { cs.sortBy { a, b -> key[a] > key[b] || (key[a] == key[b] && a < b) } }
+  else if (mode == 2u64) { cs.sortBy { a, b -> t.mtime[a] > t.mtime[b] } }
+  else { cs.sortBy { a, b -> nameOf(t, a) < nameOf(t, b) } }
+  cs
+}
+
+// display width of a name, counting each UTF-8 sequence as one column
+fun cells(s: &Bytes): U64 {
+  var n = 0u64
+  for (k in 0u64 until s.len) { if ((s[k] & 0xc0u8) != 0x80u8) { n = n + 1u64 } }
+  n
+}
+
+partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur: U64, sel: U64,
+                   top: U64, rows: U64, cols: U64, mode: U64, apparent: Bool) {
+  esc(o, b"H")
+  // header
+  esc(o, b"0;7m")
+  var head = Bytes()
+  head.append(b" dulce  ")
+  head.append(pathOf(t, cur))
+  head.append(b"   ")
+  head.append(sizeText(key[cur]))
+  head.append(b" \xc2\xb7 ")
+  pushGrouped(head, t.cnt[cur])
+  head.append(b" files")
+  var hw = Bytes()
+  pushName(hw, head)
+  if (cells(hw) > cols) { o.append(hw.sub(0u64, cols)) } else { o.append(hw); pad(o, cols - cells(hw)) }
+  esc(o, b"0m\r\n")
+  val body = rows - 2u64
+  val whole = if (key[cur] == 0u64) 1u64 else key[cur]
+  val w = if (cols / 6u64 < 8u64) 8u64 else if (cols / 6u64 > 20u64) 20u64 else cols / 6u64
+  for (r in 0u64 until body) {
+    val j = top + r
+    if (j < cs.len) {
+      val x = cs[j]
+      if (j == sel) { esc(o, b"7m") }
+      var line = Bytes()
+      pushRight(line, sizeText(key[x]), 6u64)
+      line.append(b"  ")
+      o.append(line)
+      pushBar(o, key[x] * 8u64 * w / whole, w, j != sel)
+      if (j == sel) { esc(o, b"0;7m") }
+      var pc = Bytes()
+      pushDec(pc, key[x] * 100u64 / whole)
+      pc.push(37u8)
+      var rest = Bytes()
+      pushRight(rest, pc, 5u64)
+      rest.append(b"  ")
+      val k = t.kind[x] & 15u8
+      if (k == 2u8 && j != sel) { esc(rest, b"1;34m") }
+      var nm = Bytes()
+      pushName(nm, nameOf(t, x))
+      if (k == 2u8) { nm.push(47u8) }
+      if ((t.kind[x] & 16u8) != 0u8) { nm.append(b"  (unreadable)") }
+      val used = 6u64 + 2u64 + w + 5u64 + 2u64
+      val room = if (cols > used) cols - used else 0u64
+      if (cells(nm) > room) { rest.append(nm.sub(0u64, room)) } else { rest.append(nm) }
+      o.append(rest)
+      esc(o, b"0m")
+      esc(o, b"K")
+    } else if (j == 0u64) {
+      o.append(b"  (empty)")
+      esc(o, b"K")
+    } else { esc(o, b"K") }
+    o.append(b"\r\n")
+  }
+  // footer
+  esc(o, b"0;2m")
+  var foot = Bytes()
+  foot.append(b" \xe2\x86\x91\xe2\x86\x93 move  \xe2\x86\x92 open  \xe2\x86\x90 up  s sort: ")
+  foot.append(if (mode == 0u64) b"size" else if (mode == 1u64) b"name" else b"newest")
+  foot.append(b"  a ")
+  foot.append(if (apparent) b"apparent size" else b"disk usage")
+  foot.append(b"  q quit")
+  if (cells(foot) > cols) { o.append(foot.sub(0u64, cols)) } else { o.append(foot) }
+  esc(o, b"K")
+  esc(o, b"0m")
+}
+
+partial fun browse(out: &mut Out, inp: &mut In, t: &Tree, kids: &Kids, apparent0: Bool): U8 {
+  if (inp.raw(1u64) != 0u64) { return 2u8 }
+  var o = Bytes()
+  esc(o, b"?1049h")
+  esc(o, b"?25l")
+  out.write(o)
+  var cur = 0u64
+  var sel = 0u64
+  var top = 0u64
+  var mode = 0u64
+  var apparent = apparent0
+  var want = 0xffffffffffffffffu64   // a node to select once its folder's list is made
+  var go = true
+  while (go) {
+    val term = out.term()
+    val rows = if ((term >> 32u64) < 4u64) 24u64 else term >> 32u64
+    val cols = if ((term & 0xffffffffu64) < 40u64) 80u64 else term & 0xffffffffu64
+    val key = if (apparent) t.app.share() else t.size.share()
+    val cs = sortedKids(t, key, kids, cur, mode)
+    val body = rows - 2u64
+    if (want != 0xffffffffffffffffu64) {
+      for (j in 0u64 until cs.len) { if (cs[j] == want) { sel = j } }
+      want = 0xffffffffffffffffu64
+    }
+    if (sel >= cs.len && cs.len > 0u64) { sel = cs.len - 1u64 }
+    if (sel < top) { top = sel }
+    if (sel >= top + body) { top = sel - body + 1u64 }
+    var s = Bytes()
+    screen(s, t, key, cs, cur, sel, top, rows, cols, mode, apparent)
+    out.write(s)
+    val c = inp.readByte()
+    var k = c
+    if (c == 27u64) {
+      val c2 = inp.readByte()
+      if (c2 == 91u64 || c2 == 79u64) {
+        val c3 = inp.readByte()
+        k = if (c3 == 65u64) 1000u64 else if (c3 == 66u64) 1001u64 else if (c3 == 67u64) 1002u64
+            else if (c3 == 68u64) 1003u64 else if (c3 == 53u64) { val z = inp.readByte(); 1004u64 }
+            else if (c3 == 54u64) { val z = inp.readByte(); 1005u64 } else 0u64
+      } else { k = 113u64 }
+    }
+    if (k == 256u64 || k == 113u64 || k == 3u64) { go = false }                       // q, ^C, end
+    else if (k == 1000u64 || k == 107u64) { if (sel > 0u64) { sel = sel - 1u64 } }     // up, k
+    else if (k == 1001u64 || k == 106u64) { if (sel + 1u64 < cs.len) { sel = sel + 1u64 } }
+    else if (k == 1004u64) { sel = if (sel > body) sel - body else 0u64 }               // page up
+    else if (k == 1005u64) { sel = if (cs.len == 0u64) 0u64 else if (sel + body < cs.len) sel + body else cs.len - 1u64 }
+    else if (k == 103u64) { sel = 0u64 }                                                // g
+    else if (k == 71u64) { sel = if (cs.len > 0u64) cs.len - 1u64 else 0u64 }          // G
+    else if (k == 1002u64 || k == 13u64 || k == 108u64) {                              // open
+      if (sel < cs.len && (t.kind[cs[sel]] & 15u8) == 2u8) {
+        cur = cs[sel]
+        sel = 0u64
+        top = 0u64
+      }
+    } else if (k == 1003u64 || k == 104u64 || k == 127u64) {                          // up
+      if (cur != 0u64) {
+        want = cur
+        cur = t.par[cur]
+        sel = 0u64
+        top = 0u64
+      }
+    } else if (k == 115u64) { mode = (mode + 1u64) % 3u64 }
+    else if (k == 97u64) { apparent = !apparent }
+  }
+  var e = Bytes()
+  esc(e, b"?25h")
+  esc(e, b"?1049l")
+  out.write(e)
+  inp.raw(0u64)
+  0u8
+}
