@@ -3,17 +3,24 @@ import std.*
 
 // ---- the parallel walk -------------------------------------------------------------------
 //
-// Listers take an open directory from `work`, list it with `Fs.scanRead` and send the listing
-// to `back` as one message: [directory handle u64][errors u64][records]. A record is
-// `Fs.scanRead`'s (kind u8, name length u16, link count u32, device u32, allocated bytes u64,
-// length u64, inode u64, mtime ns u64, name), except that a subdirectory's allocated-bytes
-// field holds the handle the lister opened for it (fsFail: not descended, on another file
-// system; fsFail - 1: it could not be opened). The coordinator
-// (main) hands a directory only to an idle lister, so it never blocks on `work`, and it only
-// ever waits on `back`: no cycle of full channels, so no deadlock.
+// The coordinator (`walk`) keeps the folders still to list as tree nodes, not open
+// directories, so the number of open directories stays small however wide the tree is. A job
+// for a lister is [parent's handle u64][node u64][k u64][k handles to close][name]: the lister
+// opens the folder `name` in the parent (handle 0: the view's own directory, name "."),
+// closes the k handles, lists the folder and answers [node u64][its handle u64][errors u64]
+// [records]. The handle is fsFail when the folder could not be opened, fsFail - 1 when too
+// many files were open (the job is retried). Records are `Fs.scanRead`'s: kind u8, name
+// length u16, link count u32, device u32, allocated bytes u64, length u64, inode u64, mtime
+// ns u64, the name.
+//
+// A folder's handle stays open while its subfolders are being opened in it, and is closed
+// (by a later job) once all of them have answered. The coordinator sends a job only to an
+// idle lister, so it never waits on `work`; it waits only on `back`. No cycle of full
+// channels: no deadlock.
 
 const REC: U64 = 43u64
 const CHUNK: U64 = 262144u64
+const RETRY: U64 = 0xfffffffffffffffeu64
 
 fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1u64].toU64() << 8u64)
 fun ld32(b: &Bytes, k: U64): U64 = ld16(b, k) | (ld16(b, k + 2u64) << 16u64)
@@ -22,67 +29,167 @@ fun st64(b: &mut Bytes, k: U64, v: U64) {
   for (j in 0u64 until 8u64) { b[k + j] = ((v >> (8u64 * j)) & 255u64).truncU8() }
 }
 
-suspend fun lister(fs: &mut Fs, work: Channel<U64>, back: Channel<Bytes>, oneDev: Bool) {
+suspend fun lister(fs: &mut Fs, work: Channel<Bytes>, back: Channel<Bytes>) {
   var b = Bytes.zeros(CHUNK)
   var go = true
   while (go) {
-    val h = work.receive()
-    if (h == fsFail) { go = false } else {
+    val w = work.receive()
+    if (w.len < 24u64) { go = false } else {
+      val nc = ld64(w, 16u64)
+      val off = 24u64 + 8u64 * nc
+      val c = fs.scanOpen(ld64(w, 0u64), w.sub(off, w.len - off))
+      for (i in 0u64 until nc) { fs.scanClose(ld64(w, 24u64 + 8u64 * i)) }
       var msg = Bytes.withCapacity(4096u64)
-      msg.pushLe64(h)
+      msg.pushLe64(ld64(w, 8u64))
+      msg.pushLe64(c)
       msg.pushLe64(0u64)
-      var errs = 0u64
-      var more = true
-      var dirDev = 0u64
-      var haveDev = false
-      while (more) {
-        val n = fs.scanRead(h, b)
-        if (n == 0u64 || n == fsFail || n > CHUNK) {
-          if (n != 0u64) { errs = errs + 1u64 }
-          more = false
-        } else {
-          val base = msg.len
-          msg.append(b.sub(0u64, n))
-          // the directory's own device: that of its first entry that is not a directory
-          if (oneDev && !haveDev) {
-            var k = 0u64
-            while (k + REC <= n && !haveDev) {
-              if (b[k] != 2u8) { dirDev = ld32(b, k + 7u64); haveDev = true }
-              k = k + REC + ld16(b, k + 1u64)
-            }
-          }
-          var k = 0u64
-          while (k + REC <= n) {
-            val nl = ld16(b, k + 1u64)
-            if (b[k] == 2u8) {
-              var c = fsFail
-              if (!oneDev || !haveDev || ld32(b, k + 7u64) == dirDev) {
-                c = fs.scanOpen(h, b.sub(k + REC, nl))
-                if (c == fsFail) { c = fsFail - 1u64 }
-              }
-              st64(msg, base + k + 11u64, c)
-            }
-            k = k + REC + nl
-          }
+      if (c < RETRY) {
+        var errs = 0u64
+        var more = true
+        while (more) {
+          val n = fs.scanRead(c, b)
+          if (n == 0u64 || n == fsFail || n > CHUNK) {
+            if (n != 0u64) { errs = errs + 1u64 }
+            more = false
+          } else { msg.append(b.sub(0u64, n)) }
         }
+        st64(msg, 16u64, errs)
       }
-      fs.scanClose(h)
-      st64(msg, 8u64, errs)
       back.send(msg)
     }
   }
 }
 
 // 2^d listers, each with its own view split from `fs`
-suspend fun fan(fs: Fs, d: U64, work: Channel<U64>, back: Channel<Bytes>, oneDev: Bool) {
+suspend fun fan(fs: Fs, d: U64, work: Channel<Bytes>, back: Channel<Bytes>) {
   if (d == 0u64) {
     var f = fs
-    lister(f, work, back, oneDev)
+    lister(f, work, back)
   } else {
     val (a, b) = fs.split()
     scope {
-      spawn { fan(a, d - 1u64, work, back, oneDev) }
-      spawn { fan(b, d - 1u64, work, back, oneDev) }
+      spawn { fan(a, d - 1u64, work, back) }
+      spawn { fan(b, d - 1u64, work, back) }
     }
   }
+}
+
+// one subfolder of `p` has answered: when it was the last, `p`'s handle is to be closed
+fun answered(p: U64, refs: &mut HashMap<U64, U64>, hnd: &mut HashMap<U64, U64>, closes: &mut Buf<U64>) {
+  val r = refs.get(p) ?: 1u64
+  if (r <= 1u64) {
+    refs.remove(p)
+    val h = hnd.remove(p) ?: 0u64
+    if (h != 0u64) { closes.push(h) }
+  } else { refs.insert(p, r - 1u64) }
+}
+
+// the walk: the tree below `fs`'s directory into `t`; how many folders or listings failed
+suspend fun walk(fs: Fs, fanDepth: U64, oneDev: Bool, t: &mut Tree): U64 {
+  val workers = 1u64 << fanDepth
+  val work = Channel<Bytes>(workers)
+  val back = Channel<Bytes>(1024u64)
+  var errors = 0u64
+  scope {
+    spawn { fan(fs, fanDepth, work, back) }
+    var frontier = Buf<U64>()
+    frontier.push(0u64)
+    var retry = Buf<U64>()
+    var hnd = hashMapOf<U64, U64>()     // a listed folder's open handle, while subfolders wait
+    var refs = hashMapOf<U64, U64>()    // how many of its subfolders have not answered
+    var closes = Buf<U64>()
+    var links = hashMapOf<U64, U64>()
+    var dirs = hashMapOf<U64, U64>()    // folders met, by device and inode (firmlinks, bind mounts)
+    var rootDev = 0u64
+    var stuck = 0u64
+    var idle = workers
+    var busy = 0u64
+    var go = true
+    while (go) {
+      while (idle > 0u64 && frontier.len > 0u64) {
+        val x = frontier.pop() ?: 0u64
+        var w = Bytes.withCapacity(64u64)
+        w.pushLe64(if (x == 0u64) 0u64 else (hnd.get(t.par[x]) ?: 0u64))
+        w.pushLe64(x)
+        val nc = if (closes.len > 64u64) 64u64 else closes.len
+        w.pushLe64(nc)
+        for (i in 0u64 until nc) { w.pushLe64(closes.pop() ?: 0u64) }
+        if (x == 0u64) { w.push(46u8) } else { w.append(nameOf(t, x)) }
+        work.send(w)
+        idle = idle - 1u64
+        busy = busy + 1u64
+      }
+      if (busy == 0u64) {
+        if (retry.len == 0u64) { go = false } else {
+          // nothing else runs: retried folders that fail again would fail forever
+          stuck = stuck + 1u64
+          while (retry.len > 0u64) {
+            val x = retry.pop() ?: 0u64
+            if (stuck > 3u64) {
+              errors = errors + 1u64
+              t.kind[x] = t.kind[x] | 16u8
+              if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
+            } else { frontier.push(x) }
+          }
+        }
+      } else {
+        val m = back.receive()
+        idle = idle + 1u64
+        busy = busy - 1u64
+        val x = ld64(m, 0u64)
+        val c = ld64(m, 8u64)
+        if (c == RETRY) { retry.push(x) }
+        else if (c == fsFail) {
+          errors = errors + 1u64
+          t.kind[x] = t.kind[x] | 16u8
+          if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
+        } else {
+          stuck = 0u64
+          val e = ld64(m, 16u64)
+          if (e > 0u64) {
+            errors = errors + e
+            t.kind[x] = t.kind[x] | 16u8
+          }
+          if (x == 0u64 && m.len >= 24u64 + REC) { rootDev = ld32(m, 24u64 + 7u64) }
+          // a mount point's own entry carries its parent's device; the entries inside it carry
+          // the mounted file system's, so -x is decided on the listing
+          val foreign = oneDev && x != 0u64 && m.len >= 24u64 + REC && ld32(m, 24u64 + 7u64) != rootDev
+          if (foreign) { t.kind[x] = t.kind[x] | 32u8 }
+          var subs = 0u64
+          var k = if (foreign) m.len else 24u64
+          while (k + REC <= m.len) {
+            val kind = m[k]
+            val nl = ld16(m, k + 1u64)
+            if (kind == 2u8) {
+              val y = addNode(t, x, 2u8, m.sub(k + REC, nl), ld64(m, k + 11u64), ld64(m, k + 19u64), 0u64, ld64(m, k + 35u64))
+              val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+              if (dirs.contains(key)) { t.kind[y] = t.kind[y] | 64u8 } else {
+                dirs.insert(key, 1u64)
+                frontier.push(y)
+                subs = subs + 1u64
+              }
+            } else {
+              var alloc = ld64(m, k + 11u64)
+              var len = ld64(m, k + 19u64)
+              if (ld32(m, k + 3u64) > 1u64) {
+                // a hard link: counted once, where it is first met
+                val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+                if (links.contains(key)) { alloc = 0u64; len = 0u64 } else { links.insert(key, 1u64) }
+              }
+              addNode(t, x, kind, m.sub(k + REC, nl), alloc, len, 1u64, ld64(m, k + 35u64))
+            }
+            k = k + REC + nl
+          }
+          if (subs == 0u64) { closes.push(c) } else {
+            hnd.insert(x, c)
+            refs.insert(x, subs)
+          }
+          if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
+        }
+      }
+    }
+    var s = 0u64
+    while (s < workers) { work.send(Bytes()); s = s + 1u64 }
+  }
+  errors
 }

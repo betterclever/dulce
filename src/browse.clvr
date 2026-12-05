@@ -70,6 +70,8 @@ partial fun screen(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, cs: &Buf<U64>, cur
       pushName(nm, nameOf(t, x))
       if (k == 2u8) { nm.push(47u8) }
       if ((t.kind[x] & 16u8) != 0u8) { nm.append(b"  (unreadable)") }
+      if ((t.kind[x] & 32u8) != 0u8) { nm.append(b"  (another file system)") }
+      if ((t.kind[x] & 64u8) != 0u8) { nm.append(b"  (counted elsewhere)") }
       val used = 6u64 + 2u64 + w + 5u64 + 2u64
       val room = if (cols > used) cols - used else 0u64
       if (cells(nm) > room) { rest.append(nm.sub(0u64, room)) } else { rest.append(nm) }

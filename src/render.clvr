@@ -235,6 +235,11 @@ partial fun draw(o: &mut Buf<U8>, t: &Tree, key: &Buf<U64>, kids: &Kids, rank: &
       o.append(b"  (unreadable)")
       sgr(o, color, b"0")
     }
+    if ((k & 96u8) != 0u8) {
+      sgr(o, color, b"2")
+      o.append(if ((k & 32u8) != 0u8) b"  (another file system)" else b"  (counted elsewhere)")
+      sgr(o, color, b"0")
+    }
     o.push(10u8)
     // children, the first popped first
     val cs = chosenKids(kids, rank, x)
@@ -303,6 +308,8 @@ partial fun emitJson(o: &mut Buf<U8>, t: &Tree, kids: &Kids, rank: &Buf<U64>) {
     o.append(b",\"mtime\":")
     pushDec(o, t.mtime[x] / 1000000000u64)
     if ((t.kind[x] & 16u8) != 0u8) { o.append(b",\"unreadable\":true") }
+    if ((t.kind[x] & 32u8) != 0u8) { o.append(b",\"other_fs\":true") }
+    if ((t.kind[x] & 64u8) != 0u8) { o.append(b",\"counted_elsewhere\":true") }
     o.append(b"}\n")
   }
 }

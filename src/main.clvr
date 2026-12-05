@@ -29,6 +29,8 @@ fun num(a: &Bytes): U64 {
   if (ok) v else 0xffffffffffffffffu64
 }
 
+// a whole disk is millions of entries; the tree is ~60 bytes an entry plus its name
+@limits(heap = 65536 MiB)
 suspend fun main(io: Io): U8 {
   val (sout, err, inp, fs0, clock0, rng, net, args) = io
   var out = sout
@@ -95,8 +97,6 @@ suspend fun main(io: Io): U8 {
 
   // the view: read-only and confined to the path
   var fs = if (!havePath || path == b".") fs0.readOnly() else fs0.under(path).readOnly()
-  val root = fs.scanOpen(0u64, b".")
-  if (root == fsFail) { eout.write(b"dulce: cannot read "); eout.println(shown); return 1u8 }
 
   val tty = term != 0u64 && !oJson
   if (tty) {
@@ -107,68 +107,7 @@ suspend fun main(io: Io): U8 {
     out.write(m)
   }
   var t = newTree(shown)
-  var errors = 0u64
-  val workers = 1u64 << oFan
-  val work = Channel<U64>(workers)
-  val back = Channel<Bytes>(1024u64)
-  val oneDev = oOneDev
-  val fd = oFan
-  scope {
-    spawn { fan(fs, fd, work, back, oneDev) }
-    var frontier = Buf<U64>()
-    frontier.push(root)
-    var where = hashMapOf<U64, U64>()
-    where.insert(root, 0u64)
-    var links = hashMapOf<U64, U64>()
-    var idle = workers
-    var busy = 0u64
-    var go = true
-    while (go) {
-      while (idle > 0u64 && frontier.len > 0u64) {
-        work.send(frontier.pop() ?: 0u64)
-        idle = idle - 1u64
-        busy = busy + 1u64
-      }
-      if (busy == 0u64) { go = false } else {
-        val m = back.receive()
-        idle = idle + 1u64
-        busy = busy - 1u64
-        val h = ld64(m, 0u64)
-        val parent = where.get(h) ?: 0u64
-        val e = ld64(m, 8u64)
-        if (e > 0u64) {
-          errors = errors + e
-          t.kind[parent] = t.kind[parent] | 16u8
-        }
-        var k = 16u64
-        while (k + REC <= m.len) {
-          val kind = m[k]
-          val nl = ld16(m, k + 1u64)
-          if (kind == 2u8) {
-            val c = ld64(m, k + 11u64)
-            val x = addNode(t, parent, 2u8, m.sub(k + REC, nl), 0u64, 0u64, 0u64, ld64(m, k + 35u64))
-            if (c == fsFail - 1u64) {
-              errors = errors + 1u64
-              t.kind[x] = t.kind[x] | 16u8
-            } else if (c != fsFail) { where.insert(c, x); frontier.push(c) }
-          } else {
-            var alloc = ld64(m, k + 11u64)
-            var len = ld64(m, k + 19u64)
-            if (ld32(m, k + 3u64) > 1u64) {
-              // a hard link: counted once, where it is first met
-              val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
-              if (links.contains(key)) { alloc = 0u64; len = 0u64 } else { links.insert(key, 1u64) }
-            }
-            addNode(t, parent, kind, m.sub(k + REC, nl), alloc, len, 1u64, ld64(m, k + 35u64))
-          }
-          k = k + REC + nl
-        }
-        where.remove(h)
-      }
-    }
-    var s = 0u64
-    while (s < workers) { work.send(fsFail); s = s + 1u64 }
-  }
+  val errors = walk(fs, oFan, oOneDev, t)
   total(t)
   val t1 = clock.now()
   if (tty) { out.write(b"\x1b[2K\r") }

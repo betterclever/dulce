@@ -12,7 +12,8 @@ data Tree(
   val size: Buf<U64>,    // allocated bytes, then (after `total`) with everything below
   val app: Buf<U64>,     // length in bytes (apparent size), likewise
   val cnt: Buf<U64>,     // files, likewise
-  val kind: Buf<U8>,       // 1 file, 2 directory, 3 symbolic link, 4 other; +16 unreadable
+  val kind: Buf<U8>,       // 1 file, 2 directory, 3 symbolic link, 4 other; +16 unreadable, +32 on another
+                         // file system (-x), +64 the same folder as one counted elsewhere
   val nm: Buf<U64>,      // name: offset << 16 | length, into `names`
   val mtime: Buf<U64>,   // ns since the epoch
   val names: Buf<U8>)
