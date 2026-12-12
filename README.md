@@ -48,9 +48,11 @@ python3 tests/scan.py
 
 The test creates a temporary tree with 1,743 entries, checks expected totals and compares every JSON record by path across multiple task counts. It includes symlinks, deep paths, wide directories that require several reads and a run limited to 64 file descriptors. The local build and tests ran on macOS arm64.
 
-## Registry install
+## macOS on Apple silicon
 
-With [clever-pkg](https://github.com/cleverlang/clever-pkg) and CleverLang 0.2.3 installed, run `clever-pkg install dulce`.
+Download the [release archive and SHA-256 checksum](https://github.com/betterclever/dulce/releases/latest), verify the checksum and unpack it. The executable is in `out/`. Use `bin/dulce` for the path-handling launcher. The binary is ad hoc signed and has not been notarized. You can also build from source as described above.
+
+The registry verifier does not yet support all the I/O operations used here. This version is distributed through GitHub.
 
 ## Release measurements
 
