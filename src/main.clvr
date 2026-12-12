@@ -12,7 +12,7 @@ fun usage(o: &mut Out) {
   o.write(b"  -f, --files        count files instead of bytes\n")
   o.write(b"  -x, --one-file-system  stay on PATH's file system\n")
   o.write(b"  -i, --browse       browse interactively: arrows move, open and go up\n")
-  o.write(b"  -j N               listing tasks: 1, 2, 4, 8 (default), 16 or 32\n")
+  o.write(b"  -j N               listing tasks (1 to 128)\n")
   o.write(b"      --json         the shown entries as JSON lines, for scripts and agents\n")
   o.write(b"      --plan PATH ENTRY...    a removal plan: JSON lines naming each entry as it is now\n")
   o.write(b"      --apply PATH < PLAN     check every entry again, then move them to the Trash\n")
@@ -36,6 +36,83 @@ fun num(a: &Bytes): U64 {
 
 // a whole disk is millions of entries; the tree is ~60 bytes an entry plus its name
 @limits(heap = 65536 MiB)
+partial fun relPathOf(t: &Tree, x: U64): Bytes {
+  var chain = Buf<U64>()
+  var y = x
+  while (y != 0u64) { chain.push(y); y = t.par[y] }
+  var p = Bytes()
+  var j = chain.len
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    if (p.len > 0u64) { p.push(47u8) }
+    p.append(nameOf(t, chain[j]))
+  }
+  p
+}
+
+partial fun symlinkMtime(fs: &mut Fs, t: &Tree, x: U64): U64 {
+  val par = t.par[x]
+  var chain = Buf<U64>()
+  var y = par
+  while (y != 0u64) { chain.push(y); y = t.par[y] }
+  var h = fs.scanOpen(0u64, b".")
+  if (h >= fsFail - 1u64) { return 0u64 }
+  var j = chain.len
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    val next = fs.scanOpen(h, nameOf(t, chain[j]))
+    fs.scanClose(h)
+    if (next >= fsFail - 1u64) { return 0u64 }
+    h = next
+  }
+  val target = nameOf(t, x)
+  var scratch = Bytes.zeros(32768u64)
+  var found = 0u64
+  var more = true
+  while (more) {
+    val r = fs.scanReadFull(h, scratch, 1u64)
+    if (r == fsFail) { more = false } else {
+      val eof = (r & 0x4000000000000000u64) != 0u64
+      val n = r & 0x3fffffffffffffffu64
+      var k = 0u64
+      while (k + 43u64 <= n) decreases (n - k) {
+        val nl = scratch[k + 1u64].toU64() | (scratch[k + 2u64].toU64() << 8u64)
+        if (k + 43u64 + nl > n) { break }
+        if (nl == target.len) {
+          var same = true
+          for (bi in 0u64 until nl) {
+            if (scratch[k + 43u64 + bi] != target[bi]) { same = false; break }
+          }
+          if (same) {
+            found = scratch.loadLe64(k + 35u64)
+            more = false
+            break
+          }
+        }
+        k = k + 43u64 + nl
+      }
+      if (eof || n == 0u64) { more = false }
+    }
+  }
+  fs.scanClose(h)
+  found
+}
+
+partial fun fillRankedMtimes(fs0: Fs, t: &mut Tree, rank: &Buf<U64>) {
+  if (t.mtime.len < t.par.len) { t.mtime.resize(t.par.len, 0u64) }
+  var fs = fs0
+  for (x in 1u64 until t.par.len) {
+    if (rank[x] != 0xffffffffffffffffu64) {
+      if ((t.kind[x] & 15u8) == 3u8) {
+        t.mtime[x] = symlinkMtime(fs, t, x)
+      } else {
+        val mt = fs.mtime(relPathOf(t, x))
+        if (mt != fsFail) { t.mtime[x] = mt }
+      }
+    }
+  }
+}
+
 suspend fun main(io: Io): U8 {
   val (sout, err, inp, fs0, clock0, rng, net, args) = io
   var out = sout
@@ -50,7 +127,7 @@ suspend fun main(io: Io): U8 {
   var oCounts = false
   var oJson = false
   var oBrowse = false
-  var oFan = 3u64
+  var oWorkers = 0u64
   var path = Bytes()
   var shown = Bytes()
   var havePath = false
@@ -91,9 +168,7 @@ suspend fun main(io: Io): U8 {
         if (a == b"-n") { oLines = x }
         else if (a == b"-d") { oDepth = x }
         else {
-          var d = 0u64
-          while (d < 5u64 && (1u64 << (d + 1u64)) <= x) decreases (5u64 - d) { d = d + 1u64 }
-          oFan = d
+          oWorkers = if (x == 0u64) { 1u64 } else if (x > 128u64) { 128u64 } else { x }
         }
       }
     } else if (a.len > 0u64 && a[0] == 45u8) {
@@ -132,8 +207,22 @@ suspend fun main(io: Io): U8 {
     m.append(b"\xe2\x80\xa6\x1b[0m\r")
     out.write(m)
   }
+  if (oWorkers == 0u64) {
+    val nc = args.cpus()
+    oWorkers = if (nc == 0u64) { 1u64 } else if (nc > 128u64) { 128u64 } else { nc }
+  }
   var t = newTree(shown)
-  val errors = walk(fs, oFan, oOneDev, t)
+  val limit = if (oBrowse || oCounts || oDepth != 0xffffffffffffffffu64) 0u64 else oLines
+  val lazyMtime = oJson && oLines < 1000u64
+  val needMtime = if (oJson && !lazyMtime) { 1u64 } else { 0u64 }
+  val (first, restFs) = fs.split()
+  val (backup, mtimeFs) = restFs.split()
+  var stats = Buf<U64>.zeros(2u64)
+  var errors = walk(first, oWorkers, oOneDev, limit, oApparent, needMtime, t, stats)
+  if (stats[1u64] != 0u64) {
+    t = newTree(shown)
+    errors = walk(backup, oWorkers, oOneDev, 0u64, oApparent, needMtime, t, stats)
+  }
   total(t)
   val t1 = clock.now()
   if (tty) { out.write(b"\x1b[2K\r") }
@@ -147,6 +236,7 @@ suspend fun main(io: Io): U8 {
   val kids = kidsOf(t)
   val dep = depths(t)
   val rank = pick(t, key, kids, dep, oLines, oDepth)
+  if (lazyMtime) { fillRankedMtimes(mtimeFs, t, rank) }
   var buf = Bytes()
   if (oJson) { emitJson(buf, t, kids, rank) } else { draw(buf, t, key, kids, rank, dep, oCounts, color, cols) }
 
@@ -157,7 +247,7 @@ suspend fun main(io: Io): U8 {
     buf.append(b" in ")
     pushGrouped(buf, t.cnt[0u64])
     buf.append(b" files, ")
-    pushGrouped(buf, t.par.len - t.cnt[0u64])
+    pushGrouped(buf, t.par.len + stats[0u64] - t.cnt[0u64])
     buf.append(b" folders \xc2\xb7 ")
     val ms = (t1 - t0) / 1000000u64
     pushDec(buf, ms / 1000u64)

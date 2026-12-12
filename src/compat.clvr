@@ -1,0 +1,9 @@
+package dulce
+
+// Public CleverLang 0.2.3 returns full records and signals EOF with a
+// separate empty batch. The shared scanner understands this convention.
+fun Fs.scanReadFull(&mut this, handle: U64, scratch: &mut Bytes, withMtime: U64): U64 =
+  this.scanRead(handle, scratch)
+
+// There is no online CPU query in 0.2.3. -j overrides this fallback.
+fun Args.cpus(&this): U64 = 8u64

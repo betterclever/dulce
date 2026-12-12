@@ -8,8 +8,8 @@ here=$(cd "$(dirname "$0")/.." && pwd -P)
 args=(); pos=(); mode=""; trash=""
 while (($#)); do
   case $1 in
-    -n|-d|-j) args+=("$1" "$2"); shift 2 ;;
-    --trash) trash=$2; shift 2 ;;
+    -n|-d|-j) (( $# >= 2 )) || { echo "dulce: $1 needs a value" >&2; exit 2; }; args+=("$1" "$2"); shift 2 ;;
+    --trash) (( $# >= 2 )) || { echo "dulce: --trash needs a value" >&2; exit 2; }; trash=$2; shift 2 ;;
     --plan|--apply) mode=$1; args+=("$1"); shift ;;
     --) shift; pos+=("$@"); break ;;
     -*) args+=("$1"); shift ;;

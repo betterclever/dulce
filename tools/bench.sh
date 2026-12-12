@@ -4,7 +4,7 @@
 # run each first). Cold-cache runs need `sudo purge` (macOS) before each run; not done here.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
-P=${1:-$HOME/projects/clever}; R=${2:-5}
+P=${1:-.}; R=${2:-5}
 run() { case $1 in
   dulce) "$here/bin/dulce" -n 30 --no-color "$P" ;;
   dust) dust -n 30 "$P" ;;

@@ -13,7 +13,7 @@ fun pushU(o: &mut Buf<U8>, v: U64) { pushDec(o, v) }
 // the children of `x` ordered by the sort: 0 size, 1 name, 2 newest first
 fun sortedKids(t: &Tree, key: &Buf<U64>, kids: &Kids, x: U64, mode: U64): Buf<U64> {
   var cs = Buf<U64>()
-  for (j in kids.first[x] until kids.first[x + 1u64]) { cs.push(kids.list[j]) }
+  for (j in kids.first[x] until kids.end[x]) { cs.push(j) }
   if (mode == 0u64) { cs.sortBy { a, b -> key[a] > key[b] || (key[a] == key[b] && a < b) } }
   else if (mode == 2u64) { cs.sortBy { a, b -> t.mtime[a] > t.mtime[b] } }
   else { cs.sortBy { a, b -> nameLess(t, a, b) } }

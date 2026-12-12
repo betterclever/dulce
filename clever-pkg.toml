@@ -1,0 +1,6 @@
+[registry]
+license = "Apache-2.0 WITH LLVM-exception"
+name = "dulce"
+version = "0.1.0"
+description = "Parallel disk usage with an interactive tree and JSON Lines output."
+keywords = ["cli", "filesystem", "disk-usage"]

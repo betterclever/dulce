@@ -1,0 +1,6 @@
+[package]
+name = "dulce"
+
+[[bin]]
+name = "dulce"
+entry = "src/main.clvr"

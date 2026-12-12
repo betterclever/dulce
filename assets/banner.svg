@@ -19,5 +19,5 @@
   </g>
   <text x="270" y="140" font-family="ui-rounded,'SF Pro Rounded',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif" font-size="104" font-weight="800" letter-spacing="-3" fill="url(#word)">dulce</text>
   <text x="274" y="186" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="21" fill="#c9c1d9">the sweetest disk usage</text>
-  <text x="274" y="214" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" fill="#7d7690">fast · exact · agent-safe · written in CleverLang</text>
+  <text x="274" y="214" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" fill="#7d7690">parallel disk usage · written in CleverLang</text>
 </svg>

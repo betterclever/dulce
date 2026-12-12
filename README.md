@@ -1,125 +1,68 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="dulce: the sweetest disk usage" width="760">
-</p>
+![Dulce, parallel disk usage written in CleverLang](assets/banner.svg)
 
-<p align="center">
-  Like <code>du</code>, but fast, exact, and safe to hand to an agent.<br>
-  Written in <a href="https://github.com/cleverlang/cleverlang">CleverLang</a>.
-</p>
+Dulce shows where disk space goes. Scan a directory once, browse the tree interactively or stream its largest entries as JSON Lines. Written in [CleverLang](https://github.com/cleverlang/cleverlang).
 
-## Benchmarks
+## Build and run
 
-<p align="center">
-  <img src="assets/bench.svg" alt="median wall time: dulce 4.98 s, dua 5.50 s, pdu 7.93 s, dust 8.34 s, gdu 9.61 s" width="680">
-</p>
-
-| tool | median | fastest | runs |
-| --- | ---: | ---: | --- |
-| **dulce** | **4.98 s** | **4.74 s** | 9.57 4.91 8.06 4.98 4.86 4.74 5.09 |
-| dua | 5.50 s | 5.16 s | 9.93 5.16 9.23 5.60 5.29 5.50 5.49 |
-| pdu | 7.93 s | 7.68 s | 8.47 9.22 7.68 7.93 8.00 7.81 7.72 |
-| dust | 8.34 s | 7.79 s | 16.40 8.34 10.59 8.73 7.79 7.83 7.91 |
-| gdu | 9.61 s | 7.85 s | 19.67 7.85 10.98 9.78 9.33 9.61 9.28 |
-
-`~/projects/clever` (1.68 million files, 199 GB) on an M5 Max, warm cache, tools run in turn
-for 7 rounds with `tools/bench.sh`. The machine was busy (load average about 25), so expect
-lower times on a quiet one. Cold-cache numbers are still to come.
-
-## What it looks like
-
-<p align="center">
-  <img src="assets/demo.svg" alt="dulce output: a tree of the biggest folders with bars and percentages" width="560">
-</p>
-
-## Why
-
-- **Fast.** Lists folders in parallel and reads a whole batch of entries per system call.
-  1.68 million files in about 5 s, faster than dua, pdu, dust and gdu.
-- **Exact.** Totals match `du` to the kilobyte. It counts hard links once and doesn't
-  double-count macOS firmlinks. Folders it can't read are flagged, not quietly skipped.
-- **Browsable.** `dulce -i` opens a full-screen browser over the tree it scanned, so moving
-  around is instant.
-- **Agent-safe.** Output can be JSON. Deleting is two steps: a plan, then an apply that
-  re-checks everything before it touches anything.
-- **Read-only by default.** dulce only reads below the folder you give it. Only `--apply`
-  can change anything.
-
-## Usage
+Install [CleverLang 0.2.3](https://github.com/cleverlang/cleverlang/releases/tag/v0.2.3), Clang and Bash. Run these commands at the top of the checkout. Set `CLEVER_BIN` to the absolute path of the compiler if it is outside your PATH.
 
 ```sh
-dulce                      # the current folder
-dulce ~/projects           # biggest entries as a tree, as many as fit the terminal
-dulce -n 50 -d 3 ~/data    # 50 lines, at most 3 levels deep
-dulce -s ~/data            # apparent size (file lengths) instead of disk usage
-dulce -f ~/data            # file counts instead of bytes
-dulce -x /                 # stay on one file system
-dulce -i ~/projects        # browse
-dulce --json -n 100 ~/data # JSON lines
+tools/build.sh
+bin/dulce .
+bin/dulce -i .
+bin/dulce --json -n 50 .
 ```
 
-### Browse (`-i`)
+![Tree view with file sizes, percentages and bars](assets/demo.svg)
 
-| Key | Does |
-| --- | --- |
-| `↑` `↓` or `k` `j` | move |
-| `→` or `enter` | open folder |
-| `←` or `h` | go up |
-| `s` | sort: size, name, newest |
-| `a` | disk usage / apparent size |
-| `y` | copy path to clipboard |
-| `p` | quit and print path |
-| `q` | quit |
+| Option | Behavior |
+|---|---|
+| `-n 20` | Show the largest 20 entries |
+| `-d 2` | Limit the displayed depth |
+| `-s` | Rank by apparent size |
+| `-f` | Rank by file count |
+| `-x` | Stay on the starting filesystem |
+| `-j 4` | Request four listing tasks |
+| `-i` | Browse with the arrow keys |
+| `--json` | Output one JSON object per displayed entry |
 
-### Cleaning up (`--plan` / `--apply`)
+The wrapper resolves the input path and runs `out/dulce`. The scanner uses a read-only filesystem view. `--plan` creates a proposed removal list for review. **Only use `--apply` with a plan you have reviewed.** It rechecks the selected entries and moves them to the Trash. Combining `--apply` with `--permanent` deletes the entries and their contents.
+
+## Runtime variants
+
+The default build adds [two compatibility methods](src/compat.clvr) for CleverLang 0.2.3. The scanner requests all metadata with `Fs.scanRead` and defaults to eight tasks. Override the task count with `-j`.
+
+The optimized build requires a compiler and runtime that expose `Fs.scanReadFull` and `Args.cpus`. These methods allow a scan to omit modification times until ranking and to choose the default number of tasks from the machine's online CPUs. To use that compiler, run the following command.
 
 ```sh
-dulce --plan ~/p ~/p/node_modules ~/p/build > plan.jsonl   # changes nothing
-dulce --apply ~/p < plan.jsonl                             # moves them to the Trash
-dulce --apply --permanent ~/p < plan.jsonl                 # deletes instead
+DULCE_IO=full CLEVER_BIN=/path/to/clever tools/build.sh
 ```
 
-The plan records each entry's inode, mtime and size. `--apply` checks all of it again and
-refuses the whole plan if anything changed: a file edited, a folder swapped, something new
-inside. It also refuses entries outside the folder and anything with a mount inside.
-Symbolic links are removed, never followed. To keep an entry, delete its line from the plan.
+Both builds use local worker stacks. Workers donate pending directories when a peer needs work. After traversal, a breadth-first pass places each directory's children together so the browser can navigate the result without a second scan.
 
-## Options
-
-| Flag | |
-| --- | --- |
-| `-n N` | show the N biggest entries (default: terminal height) |
-| `-d N` | at most N levels deep |
-| `-s`, `--apparent` | file lengths instead of disk usage |
-| `-f`, `--files` | count files instead of bytes |
-| `-x`, `--one-file-system` | stay on PATH's file system |
-| `-i`, `--browse` | interactive browser |
-| `-j N` | parallel listers: 1, 2, 4, 8 (default), 16, 32 |
-| `--json` | JSON lines |
-| `--plan PATH ENTRY...` | write a removal plan |
-| `--apply PATH < PLAN` | re-check, then move to the Trash |
-| `--permanent` | with `--apply`: delete instead |
-| `--trash DIR` | Trash folder (default `~/.Trash`) |
-| `--color` / `--no-color` | |
-
-## Install
-
-dulce needs a CleverLang compiler with the file-listing runtime
-([cleverlang#16](https://github.com/cleverlang/cleverlang/pull/16)) until that lands.
+## Check the build
 
 ```sh
-git clone https://github.com/betterclever/dulce && cd dulce
-CLEVER_BIN=/path/to/clever tools/build.sh
-bin/dulce ~
+python3 tests/scan.py
 ```
 
-macOS and Linux.
+The test creates a temporary tree with 1,743 entries, checks expected totals and compares every JSON record by path across multiple task counts. It includes symlinks, deep paths, wide directories that require several reads and a run limited to 64 file descriptors. The local build and tests ran on macOS arm64.
 
-## Notes
+## Registry install
 
-- `-s` adds up exact file lengths. `du -A` comes out slightly higher because it rounds each
-  file up to 512 bytes and counts folder sizes too.
-- How the folder restriction works: the CleverLang runtime only lets dulce open folders
-  below PATH, one name at a time, without following links. It isn't a kernel sandbox.
-  dulce can't reach the network at all; the compiler confirms it
-  (`clever trust src/main.clvr --sandbox`).
-- `tools/bench.sh` times dulce against dust, dua, gdu and pdu.
+With [clever-pkg](https://github.com/cleverlang/clever-pkg) and CleverLang 0.2.3 installed, run `clever-pkg install dulce`.
+
+## Release measurements
+
+| Task | Dulce | bdu 0.1.1 | Blood time / Clever time |
+|---|---:|---:|---:|
+| Disk usage | 14.112 ms | 10.754 ms | 0.762× |
+| Single worker | 27.435 ms | 26.948 ms | 0.982× |
+
+Apple M5 Max, macOS arm64, CleverLang 0.2.3, default repository build. Median of 16 alternating warm runs per executable. Wall time includes startup and output to the null device. Both commands use their own default scheduling unless labeled. Ratios above 1 favor Clever. Small differences can vary across runs.
+
+[Inputs, commands and raw results](BENCHMARKS.md)
+
+## License
+
+[Apache 2.0 with LLVM Exceptions](LICENSE). See [NOTICE](NOTICE) for attribution.

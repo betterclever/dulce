@@ -3,20 +3,20 @@ import std.*
 
 // ---- choosing what to show ---------------------------------------------------------------
 
-// children lists: kids(i) = list[first[i] until first[i + 1]], in index order
-data Kids(val first: Buf<U64>, val list: Buf<U64>)
+// The coordinator appends a whole listing in one block, so each parent has
+// exactly one contiguous range of child indices. Empty ranges default to [0,0).
+data Kids(val first: Buf<U64>, val end: Buf<U64>)
 
 fun kidsOf(t: &Tree): Kids {
   val n = t.par.len
-  var first = Buf<U64>.zeros(n + 1u64)
-  for (i in 1u64 until n) { val p = t.par[i]; first[p + 1u64] = first[p + 1u64] + 1u64 }
-  for (i in 0u64 until n) { first[i + 1u64] = first[i + 1u64] + first[i] }
-  var at = first.share()
-  var pos = Buf<U64>.zeros(n + 1u64)
-  for (i in 0u64 until n + 1u64) { pos[i] = first[i] }
-  var list = Buf<U64>.zeros(if (n > 0u64) n - 1u64 else 0u64)
-  for (i in 1u64 until n) { val p = t.par[i]; list[pos[p]] = i; pos[p] = pos[p] + 1u64 }
-  Kids(first, list)
+  var first = Buf<U64>.zeros(n)
+  var end = Buf<U64>.zeros(n)
+  for (i in 1u64 until n) {
+    val p = t.par[i]
+    if (i == 1u64 || p != t.par[i - 1u64]) { first[p] = i }
+    if (i + 1u64 == n || p != t.par[i + 1u64]) { end[p] = i + 1u64 }
+  }
+  Kids(first, end)
 }
 
 fun depths(t: &Tree): Buf<U64> {
@@ -72,7 +72,7 @@ partial fun pick(t: &Tree, key: &Buf<U64>, kids: &Kids, dep: &Buf<U64>, n: U64, 
     rank[x] = got
     got = got + 1u64
     if (dep[x] < maxDepth) {
-      for (j in kids.first[x] until kids.first[x + 1u64]) { heapPush(h, key, kids.list[j]) }
+      for (j in kids.first[x] until kids.end[x]) { heapPush(h, key, j) }
     }
   }
   rank
@@ -81,8 +81,8 @@ partial fun pick(t: &Tree, key: &Buf<U64>, kids: &Kids, dep: &Buf<U64>, n: U64, 
 // the chosen children of `x`, by rank
 fun chosenKids(kids: &Kids, rank: &Buf<U64>, x: U64): Buf<U64> {
   var out = Buf<U64>()
-  for (j in kids.first[x] until kids.first[x + 1u64]) {
-    val c = kids.list[j]
+  for (j in kids.first[x] until kids.end[x]) {
+    val c = j
     if (rank[c] != 0xffffffffffffffffu64) {
       out.push(c)
       var k = out.len - 1u64

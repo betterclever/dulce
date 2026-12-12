@@ -3,238 +3,1048 @@ import std.*
 
 // ---- the parallel walk -------------------------------------------------------------------
 //
-// The coordinator (`walk`) keeps the folders still to list as tree nodes, not open
-// directories, so the number of open directories stays small however wide the tree is. A job
-// for a lister is [parent's handle u64][node u64][k u64][k handles to close][name]: the lister
-// opens the folder `name` in the parent (handle 0: the view's own directory, name "."),
-// closes the k handles, lists the folder and answers [node u64][its handle u64][errors u64]
-// [records]. The handle is fsFail when the folder could not be opened, fsFail - 1 when too
-// many files were open (the job is retried). Records are `Fs.scanRead`'s: kind u8, name
-// length u16, link count u32, device u32, allocated bytes u64, length u64, inode u64, mtime
-// ns u64, the name.
-//
-// A folder's handle stays open while its subfolders are being opened in it, and is closed
-// (by a later job) once all of them have answered. The coordinator sends a job only to an
-// idle lister, so it never waits on `work`; it waits only on `back`. No cycle of full
-// channels: no deadlock.
+// Two paths share the exact same Tree / cutoff / hardlink / mount-boundary semantics:
+//   - workers == 1: direct zero-allocation DFS using Fs.scanReadFull (in-place parsing).
+//   - workers > 1:  pre-seeded root + flat worker pool with lock-free per-worker local
+//                   shards and local DFS stacks. Workers only touch Locked<DuWork> when
+//                   `waitersAtom.load() > 0` (to donate excess subdirs) or when their local
+//                   stack empties (~50 lock ops total instead of 1 per dir). At the end each
+//                   worker commits its shard once and an O(N) BFS reorder guarantees
+//                   `t.par[i] < i` with zero name copying.
 
 const REC: U64 = 43u64
-const CHUNK: U64 = 262144u64
+const CHUNK: U64 = 65536u64
+const EOF_BIT: U64 = 0x4000000000000000u64
+const EOF_MASK: U64 = 0x3fffffffffffffffu64
 const RETRY: U64 = 0xfffffffffffffffeu64
+const NO_HANDLE: U64 = 0u64
 
-fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1u64].toU64() << 8u64)
-fun ld32(b: &Bytes, k: U64): U64 = ld16(b, k) | (ld16(b, k + 2u64) << 16u64)
-fun ld64(b: &Bytes, k: U64): U64 = ld32(b, k) | (ld32(b, k + 4u64) << 32u64)
-fun st64(b: &mut Bytes, k: U64, v: U64) {
-  for (j in 0u64 until 8u64) { b[k + j] = ((v >> (8u64 * j)) & 255u64).truncU8() }
+inline fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1u64].toU64() << 8u64)
+inline fun ld32(b: &Bytes, k: U64): U64 = b.loadLe32(k).toU64()
+inline fun ld64(b: &Bytes, k: U64): U64 = b.loadLe64(k)
+
+// ---- fast flat open-addressed U64 set (allowed in locked class, 0 = empty) ---------------
+
+fun setMix(k: U64): U64 {
+  var h = k *% 0x9e3779b97f4a7c15u64
+  h = h ^ (h >> 30u64)
+  h = h *% 0xbf58476d1ce4e5b9u64
+  h ^ (h >> 27u64)
 }
 
-suspend fun lister(fs: &mut Fs, work: Channel<Bytes>, back: Channel<Bytes>) {
-  var b = Bytes.zeros(CHUNK)
-  var go = true
-  while (go) {
-    val w = work.receive()
-    if (w.len < 24u64) { go = false } else {
-      val nc = ld64(w, 16u64)
-      val off = 24u64 + 8u64 * nc
-      // closed first: never the job's own parent, and they free handles for the open
-      for (i in 0u64 until nc) { fs.scanClose(ld64(w, 24u64 + 8u64 * i)) }
-      // a name with `/` is a path from the view's folder (its parent's handle was given up):
-      // opened one folder at a time, at most two open at once
-      var base = ld64(w, 0u64)
-      var start = off
-      var c = 0u64
-      for (k in off until w.len) {
-        if (w[k] == 47u8 && c < RETRY) {
-          val d = fs.scanOpen(base, w.sub(start, k - start))
-          if (base != 0u64) { fs.scanClose(base) }
-          base = d
-          c = d
-          start = k + 1u64
+fun u64SetInsert(tbl: &mut Buf<U64>, meta: &mut Buf<U64>, metaIdx: U64, key0: U64): Bool {
+  val key = if (key0 == 0u64) { 0xdeadbeefcafe0001u64 } else { key0 }
+  if (tbl.len == 0u64) { tbl.resize(256u64, 0u64) }
+  if ((meta[metaIdx] + 1u64) * 2u64 >= tbl.len) {
+    val ncap = tbl.len * 2u64
+    val nmask = ncap - 1u64
+    var nt = Buf<U64>.zeros(ncap)
+    for (i in 0u64 until tbl.len) {
+      val v = tbl[i]
+      if (v != 0u64) {
+        var idx = setMix(v) & nmask
+        var fuel = ncap
+        while (fuel > 0u64 && nt[idx] != 0u64) decreases (fuel) {
+          fuel = fuel - 1u64
+          idx = (idx + 1u64) & nmask
         }
+        nt[idx] = v
       }
-      if (c < RETRY) {
-        c = fs.scanOpen(base, w.sub(start, w.len - start))
-        if (base != ld64(w, 0u64) && base != 0u64) { fs.scanClose(base) }
-      }
-      var msg = Bytes.withCapacity(4096u64)
-      msg.pushLe64(ld64(w, 8u64))
-      msg.pushLe64(c)
-      msg.pushLe64(0u64)
-      if (c < RETRY) {
-        var errs = 0u64
-        var more = true
-        while (more) {
-          val n = fs.scanRead(c, b)
-          if (n == 0u64 || n == fsFail || n > CHUNK) {
-            if (n != 0u64) { errs = errs + 1u64 }
-            more = false
-          } else { msg.append(b.sub(0u64, n)) }
-        }
-        st64(msg, 16u64, errs)
-      }
-      back.send(msg)
     }
+    tbl.truncate(0u64)
+    tbl.append(nt)
   }
+  val mask = tbl.len - 1u64
+  var idx = setMix(key) & mask
+  var fuel = tbl.len
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val cur = tbl[idx]
+    if (cur == key) { return false }
+    if (cur == 0u64) {
+      tbl[idx] = key
+      meta[metaIdx] = meta[metaIdx] + 1u64
+      return true
+    }
+    idx = (idx + 1u64) & mask
+  }
+  false
 }
 
-// 2^d listers, each with its own view split from `fs`
-suspend fun fan(fs: Fs, d: U64, work: Channel<Bytes>, back: Channel<Bytes>) {
-  if (d == 0u64) {
-    var f = fs
-    lister(f, work, back)
-  } else {
-    val (a, b) = fs.split()
-    scope {
-      spawn { fan(a, d - 1u64, work, back) }
-      spawn { fan(b, d - 1u64, work, back) }
-    }
-  }
-}
+// ---- tree & path helpers -----------------------------------------------------------------
 
-// the path of node `x` from the root's folder (`a/b/x`)
-partial fun relOf(t: &Tree, x: U64): Bytes {
+fun relOfParts(par: &Buf<U64>, nm: &Buf<U64>, names: &Buf<U8>, x: U64): Bytes {
   var chain = Buf<U64>()
   var y = x
-  while (y != 0u64) { chain.push(y); y = t.par[y] }
+  var fuel = par.len + 1u64
+  while (y != 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    chain.push(y)
+    y = par[y]
+  }
   var p = Bytes()
   var j = chain.len
   while (j > 0u64) decreases (j) {
     j = j - 1u64
-    p.append(nameOf(t, chain[j]))
+    val v = nm[chain[j]]
+    p.append(names.sub(v >> 16u64, v & 65535u64))
     if (j > 0u64) { p.push(47u8) }
   }
   p
 }
 
-// one subfolder of `p` has answered: when it was the last, `p`'s handle is to be closed
-fun answered(p: U64, refs: &mut HashMap<U64, U64>, hnd: &mut HashMap<U64, U64>, closes: &mut Buf<U64>) {
-  val r = refs.get(p) ?: 1u64
-  if (r <= 1u64) {
-    refs.remove(p)
-    val h = hnd.remove(p) ?: 0u64
-    if (h != 0u64) { closes.push(h) }
-  } else { refs.insert(p, r - 1u64) }
+fun addNodeRaw(par: &mut Buf<U64>, size: &mut Buf<U64>, app: &mut Buf<U64>, cnt: &mut Buf<U64>,
+    kind: &mut Buf<U8>, nm: &mut Buf<U64>, mtime: &mut Buf<U64>, names: &mut Buf<U8>,
+    parent: U64, k: U8, name: &Bytes, sz: U64, ap: U64, files: U64, mt: U64, withMtime: U64): U64 {
+  val i = par.len
+  par.push(parent)
+  size.push(sz)
+  app.push(ap)
+  cnt.push(files)
+  kind.push(k)
+  val nl = if (name.len > 65535u64) 65535u64 else name.len
+  nm.push((names.len << 16u64) | nl)
+  names.append(name.sub(0u64, nl))
+  if (withMtime != 0u64) { mtime.push(mt) }
+  i
 }
 
-// the walk: the tree below `fs`'s directory into `t`; how many folders or listings failed
-suspend fun walk(fs: Fs, fanDepth: U64, oneDev: Bool, t: &mut Tree): U64 {
-  val workers = 1u64 << fanDepth
-  val work = Channel<Bytes>(workers)
-  val back = Channel<Bytes>(1024u64)
-  var errors = 0u64
-  scope {
-    spawn { fan(fs, fanDepth, work, back) }
-    var frontier = Buf<U64>()
-    frontier.push(0u64)
-    var retry = Buf<U64>()
-    var hnd = hashMapOf<U64, U64>()     // a listed folder's open handle, while subfolders wait
-    var held = Buf<U64>()               // the folders given a handle in `hnd` (some since closed)
-    var refs = hashMapOf<U64, U64>()    // how many of its subfolders have not answered
-    var closes = Buf<U64>()
-    var links = hashMapOf<U64, U64>()
-    var dirs = hashMapOf<U64, U64>()    // folders met, by device and inode (firmlinks, bind mounts)
-    var rootDev = 0u64
-    var stuck = 0u64
-    var idle = workers
-    var busy = 0u64
-    var go = true
-    while (go) {
-      while (idle > 0u64 && frontier.len > 0u64) {
-        val x = frontier.pop() ?: 0u64
-        var w = Bytes.withCapacity(64u64)
-        w.pushLe64(if (x == 0u64) 0u64 else (hnd.get(t.par[x]) ?: 0u64))
-        w.pushLe64(x)
-        val nc = if (closes.len > 64u64) 64u64 else closes.len
-        w.pushLe64(nc)
-        for (i in 0u64 until nc) { w.pushLe64(closes.pop() ?: 0u64) }
-        if (x == 0u64) { w.push(46u8) }
-        else if (hnd.contains(t.par[x])) { w.append(nameOf(t, x)) }
-        else { w.append(relOf(t, x)) }
-        work.send(w)
-        idle = idle - 1u64
-        busy = busy + 1u64
-      }
-      if (busy == 0u64) {
-        if (retry.len == 0u64) { go = false } else {
-          // nothing else runs, so nothing will free a handle: give up the folders' handles
-          // kept for their subfolders (those are then opened by path), and only when there
-          // are none left count the retries that fail again (they would fail forever)
-          var freed = 0u64
-          while (held.len > 0u64) {
-            val y = held.pop() ?: 0u64
-            val h = hnd.remove(y) ?: 0u64
-            if (h != 0u64) { closes.push(h); freed = freed + 1u64 }
-          }
-          if (freed == 0u64) { stuck = stuck + 1u64 }
-          while (retry.len > 0u64) {
-            val x = retry.pop() ?: 0u64
-            if (stuck > 3u64) {
-              errors = errors + 1u64
-              t.kind[x] = t.kind[x] | 16u8
-              if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
-            } else { frontier.push(x) }
-          }
-        }
+// Open directory `name` (either one component in `base0`, or a `/`-separated path from root).
+partial fun openDirJob(fs: &mut Fs, base0: U64, name: &Bytes): U64 {
+  var base = base0
+  var start = 0u64
+  var c = 0u64
+  for (k in 0u64 until name.len) {
+    if (name[k] == 47u8 && c < RETRY) {
+      val d = fs.scanOpen(base, name.sub(start, k - start))
+      if (base != 0u64 && base != base0) { fs.scanClose(base) }
+      base = d
+      c = d
+      start = k + 1u64
+    }
+  }
+  if (c < RETRY) {
+    c = fs.scanOpen(base, name.sub(start, name.len - start))
+    if (base != base0 && base != 0u64) { fs.scanClose(base) }
+  }
+  c
+}
+
+// Read all entries of scan handle `c` into `scratch` (fast path: 1 call, zero copy) or
+// into `big` if the directory exceeds `CHUNK`. Returns (nbytes, errs | (useBig << 63)).
+partial fun readDirAll(fs: &mut Fs, c: U64, scratch: &mut Buf<U8>, big: &mut Buf<U8>, withMtime: U64): (U64, U64) {
+  val r0 = fs.scanReadFull(c, scratch, withMtime)
+  if (r0 == fsFail) { return (0u64, 1u64) }
+  val eof0 = (r0 & EOF_BIT) != 0u64
+  val n0 = r0 & EOF_MASK
+  if (n0 > scratch.len) { return (0u64, 1u64) }
+  if (eof0) { return (n0, 0u64) }
+  big.clear()
+  if (n0 > 0u64) { big.append(scratch.sub(0u64, n0)) }
+  // Workers scanning small subtrees never touch a large read buffer.
+  // Grow once on the first multi-batch listing and reuse it thereafter.
+  if (scratch.len < CHUNK) { scratch.resize(CHUNK, 0u8) }
+  var errs = 0u64
+  var more = true
+  while (more) {
+    val r = fs.scanReadFull(c, scratch, withMtime)
+    if (r == fsFail) {
+      errs = errs + 1u64
+      more = false
+    } else {
+      val eof = (r & EOF_BIT) != 0u64
+      val n = r & EOF_MASK
+      if (n > scratch.len) {
+        errs = errs + 1u64
+        more = false
       } else {
-        val m = back.receive()
-        idle = idle + 1u64
-        busy = busy - 1u64
-        val x = ld64(m, 0u64)
-        val c = ld64(m, 8u64)
-        if (c == RETRY) { retry.push(x) }
-        else if (c == fsFail) {
-          errors = errors + 1u64
-          t.kind[x] = t.kind[x] | 16u8
-          if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
+        if (n > 0u64) { big.append(scratch.sub(0u64, n)) }
+        if (eof || n == 0u64) { more = false }
+      }
+    }
+  }
+  (big.len, errs | 0x8000000000000000u64)
+}
+
+// ---- serial in-place directory parser (also used for root pre-seed & retry tail) ----------
+
+// state indices:
+//   0=cutoff, 1=goal, 2=hits, 3=omitted, 4=sum, 5=wrapped, 6=rootDev, 7=dirsCnt, 8=linksCnt, 9=minHit
+partial fun parseAndOpenIntoTree(fs: &mut Fs, c: U64, m: &Bytes, nbytes: U64, x: U64,
+    oneDev: Bool, limit: U64, apparent: Bool, withMtime: U64, t: &mut Tree,
+    frontier: &mut Buf<U64>, handles: &mut Buf<U64>, frontW: &mut Buf<U64>, retry: &mut Buf<U64>,
+    dirsTbl: &mut Buf<U64>, linksTbl: &mut Buf<U64>, st: &mut Buf<U64>): U64 {
+  if (x == 0u64 && nbytes >= REC) { st[6u64] = ld32(m, 7u64) }
+  val foreign = oneDev && x != 0u64 && nbytes >= REC && ld32(m, 7u64) != st[6u64]
+  if (foreign) { t.kind[x] = t.kind[x] | 32u8; return 0u64 }
+  var cutoff = st[0u64]
+  var goal = st[1u64]
+  var hits = st[2u64]
+  var minHit = st[9u64]
+  var sum = st[4u64]
+  var wrapped = st[5u64] != 0u64
+  var smallSize = 0u64
+  var smallApp = 0u64
+  var smallCount = 0u64
+  var errs = 0u64
+  var k = 0u64
+  while (k + REC <= nbytes) decreases (nbytes - k) {
+    val kd = m[k]
+    val nl = ld16(m, k + 1u64)
+    if (kd == 2u8) {
+      val dirScore = ld64(m, k + (if (apparent) 19u64 else 11u64))
+      if (sum + dirScore < sum) { wrapped = true }
+      sum = sum + dirScore
+      val mt = if (withMtime != 0u64) { ld64(m, k + 35u64) } else { 0u64 }
+      val y = addNode(t, x, 2u8, m.sub(k + REC, nl), ld64(m, k + 11u64), ld64(m, k + 19u64), 0u64, mt)
+      val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+      if (!u64SetInsert(dirsTbl, st, 7u64, key)) { t.kind[y] = t.kind[y] | 64u8 } else {
+        val ch = fs.scanOpen(c, m.sub(k + REC, nl))
+        if (ch == RETRY) {
+          retry.push(y)
+        } else if (ch == fsFail) {
+          errs = errs + 1u64
+          t.kind[y] = t.kind[y] | 16u8
         } else {
-          stuck = 0u64
-          val e = ld64(m, 16u64)
-          if (e > 0u64) {
-            errors = errors + e
-            t.kind[x] = t.kind[x] | 16u8
+          frontier.push(y)
+          handles.push(ch)
+          if (x == 0u64) { frontW.push(ld32(m, k + 3u64)) }
+        }
+      }
+    } else {
+      var alloc = ld64(m, k + 11u64)
+      var len = ld64(m, k + 19u64)
+      if (ld32(m, k + 3u64) > 1u64) {
+        val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+        if (!u64SetInsert(linksTbl, st, 8u64, key)) { alloc = 0u64; len = 0u64 }
+      }
+      val score = if (apparent) len else alloc
+      if (sum + score < sum) { wrapped = true }
+      sum = sum + score
+      if (score < cutoff) {
+        smallSize = smallSize + alloc
+        smallApp = smallApp + len
+        smallCount = smallCount + 1u64
+      } else {
+        val mt = if (withMtime != 0u64) { ld64(m, k + 35u64) } else { 0u64 }
+        addNode(t, x, kd, m.sub(k + REC, nl), alloc, len, 1u64, mt)
+        if (limit > 0u64 && score >= goal) {
+          if (score < minHit) { minHit = score }
+          hits = hits + 1u64
+          if (hits == limit) {
+            val nextCut = if (minHit > goal && minHit < 0xffffffffffffffffu64) { minHit } else { goal }
+            cutoff = nextCut
+            goal = if (cutoff < 0x8000000000000000u64) { cutoff * 2u64 } else { cutoff }
+            hits = 0u64
+            minHit = 0xffffffffffffffffu64
           }
-          if (x == 0u64 && m.len >= 24u64 + REC) { rootDev = ld32(m, 24u64 + 7u64) }
-          // a mount point's own entry carries its parent's device; the entries inside it carry
-          // the mounted file system's, so -x is decided on the listing
-          val foreign = oneDev && x != 0u64 && m.len >= 24u64 + REC && ld32(m, 24u64 + 7u64) != rootDev
-          if (foreign) { t.kind[x] = t.kind[x] | 32u8 }
-          var subs = 0u64
-          var k = if (foreign) m.len else 24u64
-          while (k + REC <= m.len) {
-            val kind = m[k]
-            val nl = ld16(m, k + 1u64)
-            if (kind == 2u8) {
-              val y = addNode(t, x, 2u8, m.sub(k + REC, nl), ld64(m, k + 11u64), ld64(m, k + 19u64), 0u64, ld64(m, k + 35u64))
-              val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
-              if (dirs.contains(key)) { t.kind[y] = t.kind[y] | 64u8 } else {
-                dirs.insert(key, 1u64)
-                frontier.push(y)
-                subs = subs + 1u64
-              }
-            } else {
-              var alloc = ld64(m, k + 11u64)
-              var len = ld64(m, k + 19u64)
-              if (ld32(m, k + 3u64) > 1u64) {
-                // a hard link: counted once, where it is first met
-                val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
-                if (links.contains(key)) { alloc = 0u64; len = 0u64 } else { links.insert(key, 1u64) }
-              }
-              addNode(t, x, kind, m.sub(k + REC, nl), alloc, len, 1u64, ld64(m, k + 35u64))
-            }
-            k = k + REC + nl
-          }
-          if (subs == 0u64) { closes.push(c) } else {
-            hnd.insert(x, c)
-            held.push(x)
-            refs.insert(x, subs)
-          }
-          if (x != 0u64) { answered(t.par[x], refs, hnd, closes) }
         }
       }
     }
-    var s = 0u64
-    while (s < workers) { work.send(Bytes()); s = s + 1u64 }
+    k = k + REC + nl
+  }
+  if (smallCount > 0u64) {
+    t.size[x] = t.size[x] + smallSize
+    t.app[x] = t.app[x] + smallApp
+    t.cnt[x] = t.cnt[x] + smallCount
+    st[3u64] = st[3u64] + smallCount
+  }
+  st[0u64] = cutoff
+  st[1u64] = goal
+  st[2u64] = hits
+  st[4u64] = sum
+  st[5u64] = if (wrapped) 1u64 else 0u64
+  st[9u64] = minHit
+  errs
+}
+
+// Drain a serial frontier + retry queue into `t`.
+partial fun drainSerial(fs: &mut Fs, oneDev: Bool, limit: U64, apparent: Bool, withMtime: U64, t: &mut Tree,
+    scratch: &mut Buf<U8>, big: &mut Buf<U8>,
+    frontier: &mut Buf<U64>, handles: &mut Buf<U64>, retry: &mut Buf<U64>,
+    dirsTbl: &mut Buf<U64>, linksTbl: &mut Buf<U64>, st: &mut Buf<U64>): U64 {
+  var errors = 0u64
+  var stuck = 0u64
+  var dummyW = Buf<U64>()
+  var go = true
+  while (go) {
+    if (frontier.len == 0u64) {
+      if (retry.len == 0u64) { go = false } else {
+        stuck = stuck + 1u64
+        var nextRetry = Buf<U64>()
+        while (retry.len > 0u64) {
+          val x = retry.pop() ?: 0u64
+          val rel = relOfParts(t.par, t.nm, t.names, x)
+          val c = openDirJob(fs, 0u64, rel)
+          if (c == RETRY) {
+            if (stuck > 3u64) {
+              errors = errors + 1u64
+              t.kind[x] = t.kind[x] | 16u8
+            } else { nextRetry.push(x) }
+          } else if (c == fsFail) {
+            errors = errors + 1u64
+            t.kind[x] = t.kind[x] | 16u8
+          } else {
+            stuck = 0u64
+            frontier.push(x)
+            handles.push(c)
+          }
+        }
+        while (nextRetry.len > 0u64) { retry.push(nextRetry.pop() ?: 0u64) }
+      }
+    } else {
+      val x = frontier.pop() ?: 0u64
+      val c = handles.pop() ?: 0u64
+      stuck = 0u64
+      val (nbytes, flagErr) = readDirAll(fs, c, scratch, big, withMtime)
+      val useBig = (flagErr & 0x8000000000000000u64) != 0u64
+      val e = flagErr & 0x7fffffffffffffffu64
+      if (e > 0u64) {
+        errors = errors + e
+        t.kind[x] = t.kind[x] | 16u8
+      }
+      val oe = if (useBig) {
+        parseAndOpenIntoTree(fs, c, big, nbytes, x, oneDev, limit, apparent, withMtime, t, frontier, handles, dummyW, retry, dirsTbl, linksTbl, st)
+      } else {
+        parseAndOpenIntoTree(fs, c, scratch, nbytes, x, oneDev, limit, apparent, withMtime, t, frontier, handles, dummyW, retry, dirsTbl, linksTbl, st)
+      }
+      errors = errors + oe
+      fs.scanClose(c)
+    }
   }
   errors
+}
+
+partial fun walkSerial(fs0: Fs, oneDev: Bool, limit: U64, apparent: Bool, withMtime: U64, t: &mut Tree, stats: &mut Buf<U64>): U64 {
+  var fs = fs0
+  var scratch = Bytes.zeros(CHUNK)
+  var big = Buf<U8>()
+  var frontier = Buf<U64>()
+  var handles = Buf<U64>()
+  var retry = Buf<U64>()
+  var dirsTbl = Buf<U64>.zeros(2048u64)
+  var linksTbl = Buf<U64>.zeros(256u64)
+  var st = Buf<U64>.zeros(10u64)
+  st[1u64] = 1u64
+  st[9u64] = 0xffffffffffffffffu64
+
+  val rc = fs.scanOpen(0u64, b".")
+  if (rc >= RETRY) {
+    t.kind[0u64] = t.kind[0u64] | 16u8
+    stats[0u64] = 0u64; stats[1u64] = 0u64
+    return 1u64
+  }
+  frontier.push(0u64)
+  handles.push(rc)
+  val errors = drainSerial(fs, oneDev, limit, apparent, withMtime, t, scratch, big, frontier, handles, retry, dirsTbl, linksTbl, st)
+  stats[0u64] = st[3u64]
+  stats[1u64] = if (st[5u64] != 0u64 && st[3u64] > 0u64) 1u64 else 0u64
+  errors
+}
+
+// ---- lock-free per-worker local directory parser -----------------------------------------
+
+// Local state vector `lst`:
+//   0=cutoff, 1=goal, 2=hits, 3=omitted, 4=sum, 5=wrapped, 6=dirsCnt, 7=errors, 8=minHit
+// Non-suspend parser with early-return mid-loop donation: returns next byte offset `k`
+// (`< nbytes` when `lfrontier.len >= 16` and idle workers exist so the caller can donate & wake).
+partial fun parseLocalDir(fs: &mut Fs, c: U64, m: &Bytes, startK: U64, nbytes: U64, uid: U64, errCnt: U64,
+    sid: U64, oneDev: Bool, rootDev: U64, limit: U64, apparent: Bool, withMtime: U64,
+    lpar: &mut Buf<U64>, lsize: &mut Buf<U64>, lapp: &mut Buf<U64>, lcnt: &mut Buf<U64>,
+    lkind: &mut Buf<U8>, lnm: &mut Buf<U64>, lmtime: &mut Buf<U64>, lnames: &mut Buf<U8>,
+    lfrontier: &mut Buf<U64>, lhandles: &mut Buf<U64>, lretry: &mut Buf<U64>,
+    lpatches: &mut Buf<U64>, llinks: &mut Buf<U64>, ldirs: &mut Buf<U64>,
+    ldirsTbl: &mut Buf<U64>, lst: &mut Buf<U64>, waitersAtom: &Atomic<U64>, cutoffAtom: &Atomic<U64>): U64 {
+  val sameShard = (uid >> 32u64) == sid
+  val localX = uid & 0xffffffffu64
+  var flags = 0u64
+  if (startK == 0u64) {
+    if (errCnt > 0u64) {
+      lst[7u64] = lst[7u64] + errCnt
+      flags = flags | 16u64
+    }
+    val foreign = oneDev && uid != 0u64 && nbytes >= REC && ld32(m, 7u64) != rootDev
+    if (foreign) {
+      flags = flags | 32u64
+      if (sameShard) {
+        lkind[localX] = lkind[localX] | flags.truncU8()
+      } else {
+        lpatches.push(uid); lpatches.push(flags); lpatches.push(0u64); lpatches.push(0u64); lpatches.push(0u64)
+      }
+      return nbytes
+    }
+  }
+  var cutoff = lst[0u64]
+  var goal = lst[1u64]
+  var hits = lst[2u64]
+  var minHit = lst[8u64]
+  if (limit > 0u64) {
+    val gcut = cutoffAtom.load()
+    if (gcut > cutoff) {
+      cutoff = gcut
+      if (goal <= cutoff && cutoff < 0x8000000000000000u64) { goal = cutoff * 2u64 }
+      hits = 0u64
+      minHit = 0xffffffffffffffffu64
+    }
+  }
+  var sum = lst[4u64]
+  var wrapped = lst[5u64] != 0u64
+  var smallSize = 0u64
+  var smallApp = 0u64
+  var smallCount = 0u64
+  var errs = 0u64
+  val sidShift = sid << 32u64
+  var k = startK
+  while (k + REC <= nbytes) decreases (nbytes - k) {
+    val kd = m[k]
+    val nl = ld16(m, k + 1u64)
+    if (kd == 2u8) {
+      val dirScore = ld64(m, k + (if (apparent) 19u64 else 11u64))
+      if (sum + dirScore < sum) { wrapped = true }
+      sum = sum + dirScore
+      val mt = if (withMtime != 0u64) { ld64(m, k + 35u64) } else { 0u64 }
+      val y = addNodeRaw(lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+        uid, 2u8, m.sub(k + REC, nl), ld64(m, k + 11u64), ld64(m, k + 19u64), 0u64, mt, withMtime)
+      val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+      if (!u64SetInsert(ldirsTbl, lst, 6u64, key)) {
+        lkind[y] = lkind[y] | 64u8
+      } else {
+        ldirs.push(y)
+        ldirs.push(key)
+        val ch = fs.scanOpen(c, m.sub(k + REC, nl))
+        if (ch == RETRY) {
+          lretry.push(sidShift | y)
+        } else if (ch == fsFail) {
+          errs = errs + 1u64
+          lkind[y] = lkind[y] | 16u8
+        } else {
+          lfrontier.push(sidShift | y)
+          lhandles.push(ch)
+          if (lfrontier.len >= 16u64 && waitersAtom.load() > 0u64) {
+            k = k + REC + nl
+            break
+          }
+        }
+      }
+    } else {
+      val alloc = ld64(m, k + 11u64)
+      val len = ld64(m, k + 19u64)
+      val nlink = ld32(m, k + 3u64)
+      val score = if (apparent) len else alloc
+      if (sum + score < sum) { wrapped = true }
+      sum = sum + score
+      if (nlink > 1u64) {
+        val mt = if (withMtime != 0u64) { ld64(m, k + 35u64) } else { 0u64 }
+        val y = addNodeRaw(lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+          uid, kd, m.sub(k + REC, nl), alloc, len, 1u64, mt, withMtime)
+        val key = ld64(m, k + 27u64) ^ (ld32(m, k + 7u64) << 44u64)
+        llinks.push(y)
+        llinks.push(key)
+      } else if (score < cutoff) {
+        smallSize = smallSize + alloc
+        smallApp = smallApp + len
+        smallCount = smallCount + 1u64
+      } else {
+        val mt = if (withMtime != 0u64) { ld64(m, k + 35u64) } else { 0u64 }
+        addNodeRaw(lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+          uid, kd, m.sub(k + REC, nl), alloc, len, 1u64, mt, withMtime)
+        if (limit > 0u64 && score >= goal) {
+          if (score < minHit) { minHit = score }
+          hits = hits + 1u64
+          if (hits == limit) {
+            val nextCut = if (minHit > goal && minHit < 0xffffffffffffffffu64) { minHit } else { goal }
+            cutoff = nextCut
+            if (cutoff > cutoffAtom.load()) { cutoffAtom.store(cutoff) }
+            goal = if (cutoff < 0x8000000000000000u64) { cutoff * 2u64 } else { cutoff }
+            hits = 0u64
+            minHit = 0xffffffffffffffffu64
+          }
+        }
+      }
+    }
+    k = k + REC + nl
+  }
+  if (smallCount > 0u64 || flags != 0u64) {
+    if (sameShard) {
+      if (flags != 0u64) { lkind[localX] = lkind[localX] | flags.truncU8() }
+      if (smallCount > 0u64) {
+        lsize[localX] = lsize[localX] + smallSize
+        lapp[localX] = lapp[localX] + smallApp
+        lcnt[localX] = lcnt[localX] + smallCount
+      }
+    } else {
+      lpatches.push(uid)
+      lpatches.push(flags)
+      lpatches.push(smallSize)
+      lpatches.push(smallApp)
+      lpatches.push(smallCount)
+    }
+  }
+  lst[0u64] = cutoff
+  lst[1u64] = goal
+  lst[2u64] = hits
+  lst[3u64] = lst[3u64] + smallCount
+  lst[4u64] = sum
+  lst[5u64] = if (wrapped) 1u64 else 0u64
+  lst[7u64] = lst[7u64] + errs
+  lst[8u64] = minHit
+  if (k + REC <= nbytes) { k } else { nbytes }
+}
+
+// ---- lightweight work-stealing pool + one-shot shard collector ---------------------------
+
+const WS_INFLIGHT: U64 = 0u64
+const WS_WAITERS: U64 = 1u64
+const WS_DONE: U64 = 2u64
+const WS_QHEAD: U64 = 3u64
+const WS_ERRORS: U64 = 4u64
+const WS_OMITTED: U64 = 5u64
+const WS_SUM: U64 = 6u64
+const WS_WRAPPED: U64 = 7u64
+
+locked class DuWork(
+  var qUid: Buf<U64>,
+  var qHandle: Buf<U64>,
+  var qRetry: Buf<U64>,
+  var ws: Buf<U64>,
+  var shBase: Buf<U64>,
+  var allPar: Buf<U64>,
+  var allSize: Buf<U64>,
+  var allApp: Buf<U64>,
+  var allCnt: Buf<U64>,
+  var allKind: Buf<U8>,
+  var allNm: Buf<U64>,
+  var allMtime: Buf<U64>,
+  var allNames: Buf<U8>,
+  var allPatches: Buf<U64>,
+  var allLinks: Buf<U64>,
+  var allDirs: Buf<U64>
+) {
+  // Called only when worker's local stack is empty.
+  // out = [status (0=exit, 1=park, 2=wakeAllExit, 3=gotJob), toWake, uid, handle, remQ]
+  fun takeWork(hadJob: Bool, out: &mut Buf<U64>) {
+    if (hadJob && ws[WS_INFLIGHT] > 0u64) { ws[WS_INFLIGHT] = ws[WS_INFLIGHT] - 1u64 }
+    if (ws[WS_DONE] != 0u64) { out[0u64] = 0u64; out[1u64] = 0u64; out[4u64] = 0u64; return }
+    val qlen = qUid.len - ws[WS_QHEAD]
+    if (qlen > 0u64) {
+      val h = ws[WS_QHEAD]
+      val uid = qUid[h]
+      val ch = qHandle[h]
+      ws[WS_QHEAD] = h + 1u64
+      if (ws[WS_QHEAD] == qUid.len) {
+        qUid.truncate(0u64)
+        qHandle.truncate(0u64)
+        ws[WS_QHEAD] = 0u64
+      }
+      ws[WS_INFLIGHT] = ws[WS_INFLIGHT] + 1u64
+      val remQ = qUid.len - ws[WS_QHEAD]
+      val w = if (remQ < ws[WS_WAITERS]) { remQ } else { ws[WS_WAITERS] }
+      ws[WS_WAITERS] = ws[WS_WAITERS] - w
+      out[0u64] = 3u64
+      out[1u64] = w
+      out[2u64] = uid
+      out[3u64] = ch
+      out[4u64] = remQ
+      return
+    }
+    if (ws[WS_INFLIGHT] == 0u64) {
+      ws[WS_DONE] = 1u64
+      val w = ws[WS_WAITERS]
+      ws[WS_WAITERS] = 0u64
+      out[0u64] = if (w == 0u64) 0u64 else 2u64
+      out[1u64] = w
+      out[4u64] = 0u64
+      return
+    }
+    ws[WS_WAITERS] = ws[WS_WAITERS] + 1u64
+    out[0u64] = 1u64
+    out[1u64] = 0u64
+    out[4u64] = 0u64
+  }
+
+  // Donate excess subdirs when queue is low or idle workers exist.
+  // Returns (newQLen << 32) | toWake.
+  fun donate(uids: &Buf<U64>, hs: &Buf<U64>, n: U64): U64 {
+    for (i in 0u64 until n) {
+      qUid.push(uids[i])
+      qHandle.push(hs[i])
+    }
+    val qlen = qUid.len - ws[WS_QHEAD]
+    val w = if (qlen < ws[WS_WAITERS]) { qlen } else { ws[WS_WAITERS] }
+    ws[WS_WAITERS] = ws[WS_WAITERS] - w
+    (qlen << 32u64) | w
+  }
+
+  // Called ONCE per worker at the very end of traversal.
+  fun submitShard(sid: U64,
+      lpar: &Buf<U64>, lsize: &Buf<U64>, lapp: &Buf<U64>, lcnt: &Buf<U64>,
+      lkind: &Buf<U8>, lnm: &Buf<U64>, lmtime: &Buf<U64>, lnames: &Buf<U8>,
+      lretry: &Buf<U64>, lpatches: &Buf<U64>, llinks: &Buf<U64>, ldirs: &Buf<U64>,
+      errs: U64, omit: U64, ssum: U64, swrap: U64) {
+    val base = allPar.len
+    val nameBase = allNames.len
+    shBase[sid] = base
+    allPar.append(lpar)
+    allSize.append(lsize)
+    allApp.append(lapp)
+    allCnt.append(lcnt)
+    allKind.append(lkind)
+    val nmShift = nameBase << 16u64
+    for (i in 0u64 until lnm.len) {
+      allNm.push(lnm[i] + nmShift)
+    }
+    allMtime.append(lmtime)
+    allNames.append(lnames)
+    for (i in 0u64 until lretry.len) { qRetry.push(lretry[i]) }
+    allPatches.append(lpatches)
+    var i = 0u64
+    while (i + 1u64 < llinks.len) decreases (llinks.len - i) {
+      allLinks.push(base + llinks[i])
+      allLinks.push(llinks[i + 1u64])
+      i = i + 2u64
+    }
+    var j = 0u64
+    while (j + 1u64 < ldirs.len) decreases (ldirs.len - j) {
+      allDirs.push(base + ldirs[j])
+      allDirs.push(ldirs[j + 1u64])
+      j = j + 2u64
+    }
+    ws[WS_ERRORS] = ws[WS_ERRORS] + errs
+    ws[WS_OMITTED] = ws[WS_OMITTED] + omit
+    if (swrap != 0u64 || ws[WS_SUM] + ssum < ws[WS_SUM]) { ws[WS_WRAPPED] = 1u64 }
+    ws[WS_SUM] = ws[WS_SUM] + ssum
+  }
+
+  fun takeShBase(): Buf<U64> = shBase.share()
+  fun takeAllPar(): Buf<U64> = allPar.share()
+  fun takeAllSize(): Buf<U64> = allSize.share()
+  fun takeAllApp(): Buf<U64> = allApp.share()
+  fun takeAllCnt(): Buf<U64> = allCnt.share()
+  fun takeAllKind(): Buf<U8> = allKind.share()
+  fun takeAllNm(): Buf<U64> = allNm.share()
+  fun takeAllMtime(): Buf<U64> = allMtime.share()
+  fun takeAllNames(): Buf<U8> = allNames.share()
+  fun takeAllPatches(): Buf<U64> = allPatches.share()
+  fun takeAllLinks(): Buf<U64> = allLinks.share()
+  fun takeAllDirs(): Buf<U64> = allDirs.share()
+  fun takeQRetry(): Buf<U64> = qRetry.share()
+  fun takeWs(): Buf<U64> = ws.share()
+}
+
+fun removeDonated(ids: &mut Buf<U64>, handles: &mut Buf<U64>, give: U64) {
+  val remaining = ids.len - give
+  val moved = if (give < remaining) { give } else { remaining }
+  for (k in 0u64 until moved) {
+    val src = ids.len - moved + k
+    ids[k] = ids[src]
+    handles[k] = handles[src]
+  }
+  ids.truncate(remaining)
+  handles.truncate(remaining)
+}
+
+suspend fun wakeDu(wake: Channel<U64>, n: U64, sig: U64) {
+  var k = n
+  while (k > 0u64) {
+    wake.send(sig)
+    k = k - 1u64
+  }
+}
+
+suspend fun duShardWorker(fs0: Fs, sid: U64, effWorkers: U64, pool: &Locked<DuWork>,
+    waitersAtom: &Atomic<U64>, qLenAtom: &Atomic<U64>, cutoffAtom: &Atomic<U64>, wake: Channel<U64>,
+    oneDev: Bool, rootDev: U64, limit: U64, apparent: Bool, withMtime: U64) {
+  var fs = fs0
+  var scratch = Bytes()
+  var big = Buf<U8>()
+  val qTarget = effWorkers
+  var lpar = Buf<U64>()
+  var lsize = Buf<U64>()
+  var lapp = Buf<U64>()
+  var lcnt = Buf<U64>()
+  var lkind = Buf<U8>()
+  var lnm = Buf<U64>()
+  var lmtime = Buf<U64>()
+  var lnames = Buf<U8>()
+  var lfrontier = Buf<U64>()
+  var lhandles = Buf<U64>()
+  var lretry = Buf<U64>()
+  var lpatches = Buf<U64>()
+  var llinks = Buf<U64>()
+  var ldirs = Buf<U64>()
+  var ldirsTbl = Buf<U64>()
+  var lst = Buf<U64>.zeros(9u64)
+  val initCut = cutoffAtom.load()
+  lst[0u64] = initCut
+  lst[1u64] = if (initCut > 0u64 && initCut < 0x8000000000000000u64) { initCut * 2u64 } else { 1u64 }
+  lst[8u64] = 0xffffffffffffffffu64
+  var out = Buf<U64>.zeros(5u64)
+
+  var hasJob = false
+  var curUid = 0u64
+  var curH = NO_HANDLE
+  var go = true
+  while (go) {
+    if (!hasJob) {
+      waitersAtom.fetchAdd(1u64)
+      pool.takeWork(false, out)
+      qLenAtom.store(out[4u64])
+      val status = out[0u64]
+      val toWake = out[1u64]
+      if (status == 3u64) {
+        waitersAtom.fetchSub(1u64)
+        if (toWake > 0u64) { wakeDu(wake, toWake, 1u64) }
+        if (scratch.len == 0u64) { scratch = Bytes.zeros(16384u64) }
+        curUid = out[2u64]
+        curH = out[3u64]
+        hasJob = true
+      } else if (status == 1u64) {
+        val sig = wake.receive()
+        waitersAtom.fetchSub(1u64)
+        if (sig == 0u64) { go = false }
+      } else {
+        waitersAtom.fetchSub(1u64)
+        if (status == 2u64 && toWake > 0u64) { wakeDu(wake, toWake, 0u64) }
+        go = false
+      }
+    } else {
+      // Run our entire local DFS subtree with ZERO global locks!
+      var active = true
+      while (active) {
+        val (nbytes, flagErr) = readDirAll(fs, curH, scratch, big, withMtime)
+        val useBig = (flagErr & 0x8000000000000000u64) != 0u64
+        val errCnt = flagErr & 0x7fffffffffffffffu64
+        var pos = 0u64
+        while (pos < nbytes) {
+          pos = if (useBig) {
+            parseLocalDir(fs, curH, big, pos, nbytes, curUid, errCnt, sid, oneDev, rootDev, limit, apparent, withMtime,
+              lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+              lfrontier, lhandles, lretry, lpatches, llinks, ldirs, ldirsTbl, lst, waitersAtom, cutoffAtom)
+          } else {
+            parseLocalDir(fs, curH, scratch, pos, nbytes, curUid, errCnt, sid, oneDev, rootDev, limit, apparent, withMtime,
+              lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+              lfrontier, lhandles, lretry, lpatches, llinks, ldirs, ldirsTbl, lst, waitersAtom, cutoffAtom)
+          }
+          if (pos < nbytes && lfrontier.len >= 16u64) {
+            val give = 8u64
+            // Hand the prefix straight to the queue. Fill its vacated slots
+            // from the tail, moving at most one pair for each donated job.
+            val dret = pool.donate(lfrontier, lhandles, give)
+            removeDonated(lfrontier, lhandles, give)
+            qLenAtom.store(dret >> 32u64)
+            val toWake = dret & 0xffffffffu64
+            if (toWake > 0u64) { wakeDu(wake, toWake, 1u64) }
+          }
+        }
+        fs.scanClose(curH)
+
+        // Donate shallowest local subdirs when idle workers exist or global queue drops below qTarget.
+        if (lfrontier.len >= 2u64) {
+          val wIdle = waitersAtom.load()
+          val ql = qLenAtom.load()
+          if (wIdle > 0u64 || ql < qTarget) {
+            val avail = lfrontier.len - 1u64
+            val half = lfrontier.len / 2u64
+            val want = if (wIdle > half) { wIdle } else { half }
+            val give = if (want > avail) { avail } else if (want == 0u64) { 1u64 } else { want }
+            // Hand the prefix straight to the queue. Fill its vacated slots
+            // from the tail, moving at most one pair for each donated job.
+            val dret = pool.donate(lfrontier, lhandles, give)
+            removeDonated(lfrontier, lhandles, give)
+            qLenAtom.store(dret >> 32u64)
+            val toWake = dret & 0xffffffffu64
+            if (toWake > 0u64) { wakeDu(wake, toWake, 1u64) }
+          }
+        }
+
+        if (lfrontier.len > 0u64) {
+          curUid = lfrontier.pop() ?: 0u64
+          curH = lhandles.pop() ?: NO_HANDLE
+        } else {
+          active = false
+        }
+      }
+
+      // Local subtree exhausted: release inflight and atomically grab next job or park/exit.
+      waitersAtom.fetchAdd(1u64)
+      pool.takeWork(true, out)
+      qLenAtom.store(out[4u64])
+      val status = out[0u64]
+      val toWake = out[1u64]
+      if (status == 3u64) {
+        waitersAtom.fetchSub(1u64)
+        if (toWake > 0u64) { wakeDu(wake, toWake, 1u64) }
+        curUid = out[2u64]
+        curH = out[3u64]
+      } else if (status == 1u64) {
+        hasJob = false
+        val sig = wake.receive()
+        waitersAtom.fetchSub(1u64)
+        if (sig == 0u64) { go = false }
+      } else {
+        waitersAtom.fetchSub(1u64)
+        if (status == 2u64 && toWake > 0u64) { wakeDu(wake, toWake, 0u64) }
+        go = false
+      }
+    }
+  }
+
+  pool.submitShard(sid, lpar, lsize, lapp, lcnt, lkind, lnm, lmtime, lnames,
+    lretry, lpatches, llinks, ldirs, lst[7u64], lst[3u64], lst[4u64], lst[5u64])
+}
+
+// ---- O(N) topological shard merge (preserves t.par[i] < i, zero name copy) ---------------
+
+fun mergeShardsToTree(shBase: &Buf<U64>,
+    allPar: &mut Buf<U64>, allSize: &mut Buf<U64>, allApp: &mut Buf<U64>, allCnt: &mut Buf<U64>,
+    allKind: &mut Buf<U8>, allNm: &Buf<U64>, allMtime: &Buf<U64>, allNames: &mut Buf<U8>,
+    allPatches: &Buf<U64>, allLinks: &Buf<U64>, allDirs: &Buf<U64>,
+    dirsTbl: &mut Buf<U64>, linksTbl: &mut Buf<U64>, st: &mut Buf<U64>,
+    qRetry: &Buf<U64>, outRetry: &mut Buf<U64>): Tree {
+  val n = allPar.len
+  // 1. Apply cross-shard patches (small-file aggregates + error/foreign flags for stolen dirs)
+  var pi = 0u64
+  while (pi + 4u64 < allPatches.len) decreases (allPatches.len - pi) {
+    val uid = allPatches[pi]
+    val flat = shBase[uid >> 32u64] + (uid & 0xffffffffu64)
+    val fl = allPatches[pi + 1u64]
+    if (fl != 0u64) { allKind[flat] = allKind[flat] | fl.truncU8() }
+    allSize[flat] = allSize[flat] + allPatches[pi + 2u64]
+    allApp[flat] = allApp[flat] + allPatches[pi + 3u64]
+    allCnt[flat] = allCnt[flat] + allPatches[pi + 4u64]
+    pi = pi + 5u64
+  }
+  // 2. Cross-shard hardlink deduplication
+  var li = 0u64
+  while (li + 1u64 < allLinks.len) decreases (allLinks.len - li) {
+    val flat = allLinks[li]
+    val key = allLinks[li + 1u64]
+    if (!u64SetInsert(linksTbl, st, 8u64, key)) {
+      allSize[flat] = 0u64
+      allApp[flat] = 0u64
+    }
+    li = li + 2u64
+  }
+  // 3. Cross-shard directory deduplication (mark duplicates with | 64)
+  var di = 0u64
+  while (di + 1u64 < allDirs.len) decreases (allDirs.len - di) {
+    val flat = allDirs[di]
+    val key = allDirs[di + 1u64]
+    if (!u64SetInsert(dirsTbl, st, 7u64, key)) {
+      allKind[flat] = allKind[flat] | 64u8
+    }
+    di = di + 2u64
+  }
+  // 4. Resolve every tagged parent UID -> flat index and count children (reuse head in-place)
+  var head = Buf<U64>.zeros(n + 1u64)
+  for (i in 1u64 until n) {
+    val puid = allPar[i]
+    val pf = shBase[puid >> 32u64] + (puid & 0xffffffffu64)
+    allPar[i] = pf
+    head[pf] = head[pf] + 1u64
+  }
+  // Inclusive ends become starts as children are scattered backwards.
+  // This preserves sibling order and avoids a second cursor array.
+  var acc = 0u64
+  for (i in 0u64 until n) {
+    acc = acc + head[i]
+    head[i] = acc
+  }
+  head[n] = acc
+  var children = Buf<U64>.zeros(acc)
+  var back = n
+  while (back > 1u64) decreases (back) {
+    back = back - 1u64
+    val pf = allPar[back]
+    val pos = head[pf] - 1u64
+    children[pos] = back
+    head[pf] = pos
+  }
+  // 5. BFS from root 0 -> guarantees par[k] < k and contiguous children per parent
+  var order = Buf<U64>.withCapacity(n)
+  // The queue index is the new parent index. Only descriptor retries
+  // need a flat-to-BFS lookup after the traversal completes.
+  val retrying = qRetry.len > 0u64
+  var newId = if (retrying) { Buf<U64>.zeros(n) } else { Buf<U64>() }
+  order.push(0u64)
+  var qh = 0u64
+  var fuel = n + 1u64
+  while (qh < order.len && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val u = order[qh]
+    qh = qh + 1u64
+    val hs = head[u]
+    val he = head[u + 1u64]
+    for (e in hs until he) {
+      val v = children[e]
+      allPar[v] = qh - 1u64
+      if (retrying) { newId[v] = order.len }
+      order.push(v)
+    }
+  }
+  val m = order.len
+  var par = Buf<U64>.withCapacity(m)
+  var size = Buf<U64>.withCapacity(m)
+  var app = Buf<U64>.withCapacity(m)
+  var cnt = Buf<U64>.withCapacity(m)
+  var kind = Buf<U8>.withCapacity(m)
+  var nm = Buf<U64>.withCapacity(m)
+  val copyMtime = allMtime.len == n
+  var mtime = if (copyMtime) { Buf<U64>.withCapacity(m) } else { Buf<U64>() }
+  for (k in 0u64 until m) {
+    val u = order[k]
+    par.push(allPar[u])
+    size.push(allSize[u])
+    app.push(allApp[u])
+    cnt.push(allCnt[u])
+    kind.push(allKind[u])
+    nm.push(allNm[u])
+    if (copyMtime) { mtime.push(allMtime[u]) }
+  }
+  // Map any EMFILE retries to their new tree indices
+  for (r in 0u64 until qRetry.len) {
+    val uid = qRetry[r]
+    val flat = shBase[uid >> 32u64] + (uid & 0xffffffffu64)
+    outRetry.push(newId[flat])
+  }
+  Tree(par, size, app, cnt, kind, nm, mtime, allNames.share())
+}
+
+// the walk: the tree below `fs`'s directory into `t`; how many folders or listings failed
+suspend fun walk(fs: Fs, workers0: U64, oneDev: Bool, limit: U64, apparent: Bool, withMtime: U64, t: &mut Tree, stats: &mut Buf<U64>): U64 {
+  val workers = if (workers0 == 0u64) { 1u64 } else { workers0 }
+  if (workers <= 1u64) {
+    return walkSerial(fs, oneDev, limit, apparent, withMtime, t, stats)
+  }
+
+  val (rootFs0, workerFs0) = fs.split()
+  var rootFs = rootFs0
+  var scratch = Bytes.zeros(16384u64)
+  var big = Buf<U8>()
+  var errors = 0u64
+  var frontier = Buf<U64>()
+  var handles = Buf<U64>()
+  var frontW = Buf<U64>()
+  var retry = Buf<U64>()
+  var dirsTbl = Buf<U64>.zeros(2048u64)
+  var linksTbl = Buf<U64>.zeros(256u64)
+  var st = Buf<U64>.zeros(10u64)
+  st[1u64] = 1u64
+  st[9u64] = 0xffffffffffffffffu64
+
+  val rc = rootFs.scanOpen(0u64, b".")
+  if (rc >= RETRY) {
+    t.kind[0u64] = t.kind[0u64] | 16u8
+    stats[0u64] = 0u64; stats[1u64] = 0u64
+    return 1u64
+  }
+  val (nbytes, flagErr) = readDirAll(rootFs, rc, scratch, big, withMtime)
+  val useBig = (flagErr & 0x8000000000000000u64) != 0u64
+  val re = flagErr & 0x7fffffffffffffffu64
+  if (re > 0u64) {
+    errors = errors + re
+    t.kind[0u64] = t.kind[0u64] | 16u8
+  }
+  val oe = if (useBig) {
+    parseAndOpenIntoTree(rootFs, rc, big, nbytes, 0u64, oneDev, limit, apparent, withMtime, t, frontier, handles, frontW, retry, dirsTbl, linksTbl, st)
+  } else {
+    parseAndOpenIntoTree(rootFs, rc, scratch, nbytes, 0u64, oneDev, limit, apparent, withMtime, t, frontier, handles, frontW, retry, dirsTbl, linksTbl, st)
+  }
+  errors = errors + oe
+  rootFs.scanClose(rc)
+  // LPT root scheduling: sort initial subdirs by descending entrycount so largest subtrees start first.
+  if (frontW.len == frontier.len && frontier.len > 1u64) {
+    for (ii in 1u64 until frontier.len) {
+      val kw = frontW[ii]
+      val kf = frontier[ii]
+      val kh = handles[ii]
+      var jj = ii
+      while (jj > 0u64 && frontW[jj - 1u64] < kw) decreases (jj) {
+        frontW[jj] = frontW[jj - 1u64]
+        frontier[jj] = frontier[jj - 1u64]
+        handles[jj] = handles[jj - 1u64]
+        jj = jj - 1u64
+      }
+      frontW[jj] = kw
+      frontier[jj] = kf
+      handles[jj] = kh
+    }
+  }
+  val rootDev = st[6u64]
+  val subs = frontier.len + retry.len
+  if (subs == 0u64) {
+    stats[0u64] = st[3u64]
+    stats[1u64] = if (st[5u64] != 0u64 && st[3u64] > 0u64) 1u64 else 0u64
+    return errors
+  }
+
+  val effWorkers = workers
+  var ws = Buf<U64>.zeros(8u64)
+  ws[WS_ERRORS] = errors
+  ws[WS_OMITTED] = st[3u64]
+  ws[WS_SUM] = st[4u64]
+  ws[WS_WRAPPED] = st[5u64]
+  var shBase = Buf<U64>.zeros(effWorkers + 1u64)
+
+  val initQLen = frontier.len
+  val pool = DuWork(
+    frontier, handles, retry, ws, shBase,
+    t.par.share(), t.size.share(), t.app.share(), t.cnt.share(), t.kind.share(), t.nm.share(),
+    if (withMtime != 0u64) { t.mtime.share() } else { Buf<U64>() }, t.names.share(),
+    Buf<U64>(), Buf<U64>(), Buf<U64>()
+  ).share()
+  val waitersAtom = Atomic<U64>(0u64)
+  val _pad1 = Bytes.zeros(128u64)
+  val qLenAtom = Atomic<U64>(initQLen)
+  val _pad2 = Bytes.zeros(128u64)
+  val cutoffAtom = Atomic<U64>(st[0u64])
+  val wake = Channel<U64>(effWorkers * 4u64 + 8u64)
+
+  scope {
+    var rem = workerFs0
+    for (w in 1u64 until effWorkers) {
+      val (a, b) = rem.split()
+      rem = b
+      spawn { duShardWorker(a, w, effWorkers, pool, waitersAtom, qLenAtom, cutoffAtom, wake, oneDev, rootDev, limit, apparent, withMtime) }
+    }
+    duShardWorker(rem, effWorkers, effWorkers, pool, waitersAtom, qLenAtom, cutoffAtom, wake, oneDev, rootDev, limit, apparent, withMtime)
+  }
+
+  var allPar = pool.takeAllPar()
+  var allSize = pool.takeAllSize()
+  var allApp = pool.takeAllApp()
+  var allCnt = pool.takeAllCnt()
+  var allKind = pool.takeAllKind()
+  val allNm = pool.takeAllNm()
+  val allMtime = pool.takeAllMtime()
+  var allNames = pool.takeAllNames()
+  val allPatches = pool.takeAllPatches()
+  val allLinks = pool.takeAllLinks()
+  val allDirs = pool.takeAllDirs()
+  val qRetry = pool.takeQRetry()
+  val finalShBase = pool.takeShBase()
+  val finalWs = pool.takeWs()
+
+  var postRetry = Buf<U64>()
+  var merged = mergeShardsToTree(finalShBase, allPar, allSize, allApp, allCnt, allKind, allNm, allMtime, allNames,
+    allPatches, allLinks, allDirs, dirsTbl, linksTbl, st, qRetry, postRetry)
+
+  var totalErrors = finalWs[WS_ERRORS]
+  st[0u64] = cutoffAtom.load()
+  st[1u64] = if (st[0u64] > 0u64 && st[0u64] < 0x8000000000000000u64) { st[0u64] * 2u64 } else { 1u64 }
+  st[2u64] = 0u64
+  st[3u64] = finalWs[WS_OMITTED]
+  st[4u64] = finalWs[WS_SUM]
+  st[5u64] = finalWs[WS_WRAPPED]
+
+  if (postRetry.len > 0u64) {
+    var rf = Buf<U64>()
+    var rh = Buf<U64>()
+    totalErrors = totalErrors + drainSerial(rootFs, oneDev, limit, apparent, withMtime, merged, scratch, big, rf, rh, postRetry, dirsTbl, linksTbl, st)
+  }
+
+  t = merged
+  stats[0u64] = st[3u64]
+  stats[1u64] = if (st[5u64] != 0u64 && st[3u64] > 0u64) 1u64 else 0u64
+  totalErrors
 }

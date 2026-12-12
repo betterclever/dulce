@@ -19,7 +19,7 @@ data Tree(
   val names: Buf<U8>)
 
 fun newTree(rootName: &Bytes): Tree {
-  var t = Tree(Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+  var t = Tree(Buf<U64>.withCapacity(256u64), Buf<U64>.withCapacity(256u64), Buf<U64>.withCapacity(256u64), Buf<U64>.withCapacity(256u64), Buf<U8>.withCapacity(256u64), Buf<U64>.withCapacity(256u64), Buf<U64>.withCapacity(256u64), Buf<U8>.withCapacity(4096u64))
   addNode(t, 0u64, 2u8, rootName, 0u64, 0u64, 0u64, 0u64)
   t
 }
